@@ -55,21 +55,14 @@ SYSTEM_PROMPT = (
 
 def _format_ai_html(text: str) -> str:
     """Чистит мусор от LLM и безопасно конвертирует в Telegram HTML."""
-    # Убираем блоки <think>...</think>, если модель рассуждений их вернула
     cleaned = re.sub(r"<think>.*?</think>", "", text.strip(), flags=re.DOTALL | re.IGNORECASE)
-    # Убираем случайные <br> и <br/> до экранирования
     cleaned = re.sub(r"<br\s*/?>", "\n", cleaned, flags=re.IGNORECASE)
-    # Убираем разделители таблиц вида |---|---|
     cleaned = re.sub(r"^\s*\|?[-:\s|]+\|?\s*$", "", cleaned, flags=re.MULTILINE)
-    # Убираем markdown-заголовки ### в начале строк
     cleaned = re.sub(r"^#{1,6}\s*", "", cleaned, flags=re.MULTILINE)
-    # Приводим маркеры списков (- или *) к аккуратному •
     cleaned = re.sub(r"^\s*[-*]\s+", "• ", cleaned, flags=re.MULTILINE)
-    # Схлопываем лишние пустые строки (больше 2 подряд)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
 
     safe = html.escape(cleaned.strip())
-    # Конвертируем **жирный** в <b>жирный</b>
     safe = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", safe)
     return safe
 
@@ -341,10 +334,13 @@ async def generate_dossier_ai_summary(
     summary_blocks = []
     for rec in records:
         name_ru = TEST_NAMES_RU.get(rec["test_type"], rec["test_type"])
-        summary_blocks.append(
+        block = (
             f"Тест «{name_ru}»: итог {rec['result_code']}\n"
             f"Детали шкал: {json.dumps(rec['scales_json'], ensure_ascii=False)}"
         )
+        if rec.get("answers_json"):
+            block += f"\nСохранённые ответы: {json.dumps(rec['answers_json'], ensure_ascii=False)[:3500]}"
+        summary_blocks.append(block)
 
     if len(records) == 1:
         point_2 = "**2. Что важно в цифрах** (разбор сильных перекосов и пограничных значений)"
@@ -368,6 +364,51 @@ async def generate_dossier_ai_summary(
         f"**3. Идеальная роль и задачи** (где даст максимум отдачи)\n"
         f"**4. Главные риски найма или повышения**\n"
         f"**5. Ключ к управлению** (3–4 конкретных правила: как ставить задачи, мотивировать и критиковать — списком через «• »)"
+    )
+
+    raw_text = await _call_ai(api_key, prompt)
+    return _format_ai_html(raw_text) if raw_text else None
+
+
+async def generate_short_ai_summary(
+    api_key: str | None,
+    full_name: str,
+    records: list[dict],
+    scope: str = "ALL",
+    source_ai_text: str | None = None,
+) -> str | None:
+    """Собирает краткую выжимку строго на ~10 строк из длинного ИИ-отчёта и данных БД."""
+    if not records:
+        return None
+
+    filtered = [r for r in records if scope == "ALL" or r["test_type"] == scope]
+    if not filtered:
+        filtered = records
+
+    data_blocks = []
+    for rec in filtered:
+        name_ru = TEST_NAMES_RU.get(rec["test_type"], rec["test_type"])
+        block = (
+            f"Тест «{name_ru}»: итог {rec['result_code']}\n"
+            f"Шкалы: {json.dumps(rec['scales_json'], ensure_ascii=False)}"
+        )
+        if rec.get("answers_json"):
+            block += f"\nДетальные ответы: {json.dumps(rec['answers_json'], ensure_ascii=False)[:3500]}"
+        data_blocks.append(block)
+
+    source_part = ""
+    if source_ai_text:
+        source_part = f"\n\nПодробный ИИ-разбор, из которого нужно сделать выжимку:\n{source_ai_text}\n"
+
+    prompt = (
+        f"Сделай максимально ёмкую, практичную выжимку по кандидату {full_name} строго на 8–10 коротких строк (не более 750 символов).\n\n"
+        f"Данные из базы:\n{chr(10).join(data_blocks)}"
+        f"{source_part}\n"
+        f"Требования к формату (строго 8–10 строк суммарно, без воды):\n"
+        f"• 1–2 строки: **Вердикт и уровень роли** (кто перед нами и на какую позицию готов)\n"
+        f"• 3 строки: **Главные плюсы** (3 коротких пункта через «• »)\n"
+        f"• 2–3 строки: **Главные риски** (2–3 коротких пункта через «• »)\n"
+        f"• 2 строки: **Как управлять** (2 конкретных правила для руководителя через «• »)"
     )
 
     raw_text = await _call_ai(api_key, prompt)
