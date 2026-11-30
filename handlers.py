@@ -7,10 +7,12 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from ai_analyzer import (
+    TEST_NAMES_RU,
     generate_disc_ai_portrait,
     generate_dossier_ai_summary,
     generate_leadership_ai_portrait,
     generate_mbti_ai_portrait,
+    generate_short_ai_summary,
 )
 from db import Database
 from keyboards import (
@@ -22,6 +24,7 @@ from keyboards import (
     leadership_question_kb,
     main_menu_kb,
     mbti_question_kb,
+    short_summary_kb,
 )
 from scoring import (
     DISC_DATA,
@@ -60,11 +63,21 @@ async def safe_edit_text(message: Message, text: str, reply_markup=None) -> None
             raise
 
 
-async def send_long_message(bot: Bot, chat_id: int, text: str) -> None:
+async def send_long_message(
+    bot: Bot,
+    chat_id: int,
+    text: str,
+    reply_markup=None,
+) -> None:
     chunks = [text[i:i + 4000] for i in range(0, len(text), 4000)]
-    for chunk in chunks:
+    for idx, chunk in enumerate(chunks):
+        is_last = idx == len(chunks) - 1
         try:
-            await bot.send_message(chat_id=chat_id, text=chunk)
+            await bot.send_message(
+                chat_id=chat_id,
+                text=chunk,
+                reply_markup=reply_markup if is_last else None,
+            )
         except Exception as e:
             logger.error("Не удалось отправить сообщение в %s: %s", chat_id, e)
 
@@ -77,10 +90,15 @@ def hide_user_identifiers(text: str) -> str:
     return "\n".join(lines)
 
 
-async def send_report_to_admins(bot: Bot, admin_ids: list[int], report_text: str) -> None:
+async def send_report_to_admins(
+    bot: Bot,
+    admin_ids: list[int],
+    report_text: str,
+    reply_markup=None,
+) -> None:
     clean_text = hide_user_identifiers(report_text)
     for admin_id in admin_ids:
-        await send_long_message(bot, admin_id, clean_text)
+        await send_long_message(bot, admin_id, clean_text, reply_markup=reply_markup)
 
 
 def build_mbti_question_text(q_index: int) -> str:
@@ -232,7 +250,7 @@ async def cb_cancel_test(callback: CallbackQuery, state: FSMContext) -> None:
 
 
 # =====================================================================
-# АДМИН-ДОСЬЕ (/dossier)
+# АДМИН-ДОСЬЕ (/dossier) И КРАТКАЯ ВЫЖИМКА
 # =====================================================================
 
 @router.message(Command("dossier"))
@@ -312,10 +330,6 @@ async def cb_dossier_ai(
         await callback.answer("Нет доступа", show_alert=True)
         return
 
-    if not gemini_api_key:
-        await callback.answer("Не задан GEMINI_API_KEY в Render", show_alert=True)
-        return
-
     target_user_id = int(callback.data.split(":")[2])
     records = await db.get_candidate_results(target_user_id)
     if not records:
@@ -335,11 +349,70 @@ async def cb_dossier_ai(
             f"🤖 <b>СВОДНЫЙ ИИ-ПОРТРЕТ: {html.escape(full_name)}</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n\n"
         )
-        await send_long_message(bot, callback.from_user.id, header + ai_text)
+        await send_long_message(
+            bot,
+            callback.from_user.id,
+            header + ai_text,
+            reply_markup=short_summary_kb(target_user_id, "ALL"),
+        )
     else:
         await bot.send_message(
             callback.from_user.id,
-            "⚠️ Не удалось получить ответ от Gemini API. Попробуйте чуть позже.",
+            "⚠️ Не удалось получить ответ от ИИ. Попробуйте чуть позже.",
+        )
+
+
+@router.callback_query(F.data.startswith("ai_short:"))
+async def cb_ai_short_summary(
+    callback: CallbackQuery,
+    bot: Bot,
+    admin_ids: list[int],
+    db: Database,
+    gemini_api_key: str | None,
+) -> None:
+    if callback.from_user.id not in admin_ids:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+
+    parts = callback.data.split(":")
+    target_user_id = int(parts[1])
+    scope = parts[2] if len(parts) > 2 else "ALL"
+
+    records = await db.get_candidate_results(target_user_id)
+    if not records:
+        await callback.answer("Данные кандидата не найдены", show_alert=True)
+        return
+
+    await callback.answer("⚡ Собираю краткую выжимку...")
+    full_name = records[0]["full_name"]
+
+    source_ai_text = None
+    if callback.message and callback.message.text and "ДОСЬЕ КАНДИДАТА" not in callback.message.text:
+        source_ai_text = callback.message.text
+
+    short_text = await generate_short_ai_summary(
+        api_key=gemini_api_key,
+        full_name=full_name,
+        records=records,
+        scope=scope,
+        source_ai_text=source_ai_text,
+    )
+    if short_text:
+        scope_label = (
+            TEST_NAMES_RU.get(scope, "Все пройденные тесты")
+            if scope != "ALL"
+            else "Все пройденные тесты"
+        )
+        header = (
+            f"⚡ <b>КРАТКАЯ ВЫЖИМКА: {html.escape(full_name)}</b>\n"
+            f"<i>({html.escape(scope_label)})</i>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n\n"
+        )
+        await send_long_message(bot, callback.from_user.id, header + short_text)
+    else:
+        await bot.send_message(
+            callback.from_user.id,
+            "⚠️ Не удалось получить ответ от ИИ. Попробуйте чуть позже.",
         )
 
 
@@ -458,6 +531,15 @@ async def cb_mbti_answer(
         await callback.answer()
     else:
         result = calculate_mbti(answers)
+        answers_detail = [
+            {
+                "q_num": idx + 1,
+                "question": q["text"],
+                "chosen_option": next((o["text"] for o in q["options"] if o["trait"] == trait), trait),
+                "trait": trait,
+            }
+            for idx, (q, trait) in enumerate(zip(questions, answers))
+        ]
         await db.save_result(
             user_id=callback.from_user.id,
             username=callback.from_user.username,
@@ -465,6 +547,7 @@ async def cb_mbti_answer(
             test_type="MBTI",
             result_code=result["type"],
             scales_data=result["scales"],
+            answers_data=answers_detail,
         )
 
         user_text = format_mbti_user_result(result)
@@ -492,7 +575,12 @@ async def cb_mbti_answer(
                 f"🤖 <b>ИИ-ПОРТРЕТ (MBTI): {html.escape(data['full_name'])} "
                 f"({result['type']})</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
             )
-            await send_report_to_admins(bot, admin_ids, ai_header + ai_portrait)
+            await send_report_to_admins(
+                bot,
+                admin_ids,
+                ai_header + ai_portrait,
+                reply_markup=short_summary_kb(callback.from_user.id, "MBTI"),
+            )
 
 
 @router.callback_query(TestFlow.in_mbti_test, F.data == "test:back")
@@ -575,6 +663,16 @@ async def cb_disc_answer(
         await callback.answer()
     else:
         result = calculate_disc(answers)
+        answers_detail = [
+            {
+                "block": idx + 1,
+                "most_text": next((o["text"] for o in b["options"] if o["trait"] == ans["most"]), ans["most"]),
+                "most_trait": ans["most"],
+                "least_text": next((o["text"] for o in b["options"] if o["trait"] == ans["least"]), ans["least"]),
+                "least_trait": ans["least"],
+            }
+            for idx, (b, ans) in enumerate(zip(blocks, answers))
+        ]
         await db.save_result(
             user_id=callback.from_user.id,
             username=callback.from_user.username,
@@ -587,6 +685,7 @@ async def cb_disc_answer(
                 "net": result["net"],
                 "pct": result["pct"],
             },
+            answers_data=answers_detail,
         )
 
         user_text = format_disc_user_result(result)
@@ -614,7 +713,12 @@ async def cb_disc_answer(
                 f"🤖 <b>ИИ-ПОРТРЕТ (DISC): {html.escape(data['full_name'])} "
                 f"({result['code']})</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
             )
-            await send_report_to_admins(bot, admin_ids, ai_header + ai_portrait)
+            await send_report_to_admins(
+                bot,
+                admin_ids,
+                ai_header + ai_portrait,
+                reply_markup=short_summary_kb(callback.from_user.id, "DISC"),
+            )
 
 
 @router.callback_query(TestFlow.in_disc_test, F.data == "test:back")
@@ -695,6 +799,18 @@ async def cb_leadership_answer(
         await callback.answer()
     else:
         result = calculate_leadership(answers)
+        answers_detail = [
+            {
+                "case_num": idx + 1,
+                "scale": q_item["scale"],
+                "question": q_item["text"],
+                "chosen_option_num": ans["opt_idx"] + 1,
+                "chosen_text": q_item["options"][ans["opt_idx"]]["text"],
+                "score": ans["score"],
+                "max_score": 3,
+            }
+            for idx, (q_item, ans) in enumerate(zip(questions, answers))
+        ]
         await db.save_result(
             user_id=callback.from_user.id,
             username=callback.from_user.username,
@@ -702,6 +818,7 @@ async def cb_leadership_answer(
             test_type="LEADERSHIP",
             result_code=result["code"],
             scales_data=result["scales"],
+            answers_data=answers_detail,
         )
 
         user_text = format_leadership_user_result(result)
@@ -729,7 +846,12 @@ async def cb_leadership_answer(
                 f"🤖 <b>ИИ-РАЗБОР (УПРАВЛЕНЧЕСКИЙ ПОТЕНЦИАЛ): "
                 f"{html.escape(data['full_name'])}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
             )
-            await send_report_to_admins(bot, admin_ids, ai_header + ai_portrait)
+            await send_report_to_admins(
+                bot,
+                admin_ids,
+                ai_header + ai_portrait,
+                reply_markup=short_summary_kb(callback.from_user.id, "LEADERSHIP"),
+            )
 
 
 @router.callback_query(TestFlow.in_leadership_test, F.data == "test:back")
