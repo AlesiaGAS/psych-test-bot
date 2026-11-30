@@ -343,6 +343,7 @@ async def cb_dossier_ai(
         api_key=gemini_api_key,
         full_name=full_name,
         records=records,
+        user_id=target_user_id,
     )
     if ai_text:
         header = (
@@ -396,6 +397,7 @@ async def cb_ai_short_summary(
         records=records,
         scope=scope,
         source_ai_text=source_ai_text,
+        user_id=target_user_id,
     )
     if short_text:
         scope_label = (
@@ -569,6 +571,7 @@ async def cb_mbti_answer(
             result=result,
             questions=questions,
             answers=answers,
+            user_id=callback.from_user.id,
         )
         if ai_portrait:
             ai_header = (
@@ -617,257 +620,4 @@ async def cb_disc_answer(
     gemini_api_key: str | None,
 ) -> None:
     _, raw_block_idx, step, raw_opt_idx = callback.data.split(":")
-    block_idx = int(raw_block_idx)
-    opt_idx = int(raw_opt_idx)
-
-    data = await state.get_data()
-    current_block = data["block_index"]
-    current_step = data["disc_step"]
-
-    if block_idx != current_block or step != current_step:
-        await callback.answer()
-        return
-
-    blocks = DISC_DATA["blocks"]
-
-    if step == "most":
-        await state.update_data(disc_step="least", current_most_idx=opt_idx)
-        await safe_edit_text(
-            callback.message,
-            build_disc_block_text(current_block, "least", chosen_most_idx=opt_idx),
-            reply_markup=disc_block_kb(current_block, "least", excluded_idx=opt_idx),
-        )
-        await callback.answer()
-        return
-
-    most_idx = data["current_most_idx"]
-    most_trait = blocks[current_block]["options"][most_idx]["trait"]
-    least_trait = blocks[current_block]["options"][opt_idx]["trait"]
-
-    answers: list[dict[str, str]] = data["answers"]
-    answers.append({"most": most_trait, "least": least_trait})
-    next_block = current_block + 1
-
-    if next_block < len(blocks):
-        await state.update_data(
-            block_index=next_block,
-            disc_step="most",
-            current_most_idx=None,
-            answers=answers,
-        )
-        await safe_edit_text(
-            callback.message,
-            build_disc_block_text(next_block, "most"),
-            reply_markup=disc_block_kb(next_block, "most"),
-        )
-        await callback.answer()
-    else:
-        result = calculate_disc(answers)
-        answers_detail = [
-            {
-                "block": idx + 1,
-                "most_text": next((o["text"] for o in b["options"] if o["trait"] == ans["most"]), ans["most"]),
-                "most_trait": ans["most"],
-                "least_text": next((o["text"] for o in b["options"] if o["trait"] == ans["least"]), ans["least"]),
-                "least_trait": ans["least"],
-            }
-            for idx, (b, ans) in enumerate(zip(blocks, answers))
-        ]
-        await db.save_result(
-            user_id=callback.from_user.id,
-            username=callback.from_user.username,
-            full_name=data["full_name"],
-            test_type="DISC",
-            result_code=result["code"],
-            scales_data={
-                "most": result["most"],
-                "least": result["least"],
-                "net": result["net"],
-                "pct": result["pct"],
-            },
-            answers_data=answers_detail,
-        )
-
-        user_text = format_disc_user_result(result)
-        await state.clear()
-        await safe_edit_text(callback.message, user_text, reply_markup=after_test_kb())
-        await callback.answer("Тест завершён!")
-
-        admin_text = format_disc_admin_report(
-            full_name=data["full_name"],
-            username=callback.from_user.username,
-            user_id=callback.from_user.id,
-            result=result,
-        )
-        await send_report_to_admins(bot, admin_ids, admin_text)
-
-        ai_portrait = await generate_disc_ai_portrait(
-            api_key=gemini_api_key,
-            full_name=data["full_name"],
-            result=result,
-            blocks=blocks,
-            answers=answers,
-        )
-        if ai_portrait:
-            ai_header = (
-                f"🤖 <b>ИИ-ПОРТРЕТ (DISC): {html.escape(data['full_name'])} "
-                f"({result['code']})</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
-            )
-            await send_report_to_admins(
-                bot,
-                admin_ids,
-                ai_header + ai_portrait,
-                reply_markup=short_summary_kb(callback.from_user.id, "DISC"),
-            )
-
-
-@router.callback_query(TestFlow.in_disc_test, F.data == "test:back")
-async def cb_disc_back(callback: CallbackQuery, state: FSMContext) -> None:
-    data = await state.get_data()
-    current_block = data["block_index"]
-    current_step = data["disc_step"]
-    answers: list[dict[str, str]] = data["answers"]
-
-    if current_step == "least":
-        await state.update_data(disc_step="most", current_most_idx=None)
-        await safe_edit_text(
-            callback.message,
-            build_disc_block_text(current_block, "most"),
-            reply_markup=disc_block_kb(current_block, "most"),
-        )
-    elif current_block > 0:
-        prev_block = current_block - 1
-        if answers:
-            answers.pop()
-        await state.update_data(
-            block_index=prev_block,
-            disc_step="most",
-            current_most_idx=None,
-            answers=answers,
-        )
-        await safe_edit_text(
-            callback.message,
-            build_disc_block_text(prev_block, "most"),
-            reply_markup=disc_block_kb(prev_block, "most"),
-        )
-    await callback.answer()
-
-
-# =====================================================================
-# ПРОХОЖДЕНИЕ LEADERSHIP (УПРАВЛЕНЧЕСКИЙ ПОТЕНЦИАЛ)
-# =====================================================================
-
-@router.callback_query(TestFlow.in_leadership_test, F.data.startswith("lead_ans:"))
-async def cb_leadership_answer(
-    callback: CallbackQuery,
-    state: FSMContext,
-    bot: Bot,
-    admin_ids: list[int],
-    db: Database,
-    gemini_api_key: str | None,
-) -> None:
-    _, raw_q_idx, raw_opt_idx = callback.data.split(":")
-    q_idx = int(raw_q_idx)
-    opt_idx = int(raw_opt_idx)
-
-    data = await state.get_data()
-    current_idx = data["q_index"]
-
-    if q_idx != current_idx:
-        await callback.answer()
-        return
-
-    questions = LEADERSHIP_DATA["questions"]
-    q = questions[current_idx]
-    chosen_opt = q["options"][opt_idx]
-
-    answers: list[dict] = data["answers"]
-    answers.append({
-        "scale": q["scale"],
-        "score": chosen_opt["score"],
-        "opt_idx": opt_idx,
-    })
-    next_idx = current_idx + 1
-
-    if next_idx < len(questions):
-        await state.update_data(q_index=next_idx, answers=answers)
-        await safe_edit_text(
-            callback.message,
-            build_leadership_question_text(next_idx),
-            reply_markup=leadership_question_kb(next_idx),
-        )
-        await callback.answer()
-    else:
-        result = calculate_leadership(answers)
-        answers_detail = [
-            {
-                "case_num": idx + 1,
-                "scale": q_item["scale"],
-                "question": q_item["text"],
-                "chosen_option_num": ans["opt_idx"] + 1,
-                "chosen_text": q_item["options"][ans["opt_idx"]]["text"],
-                "score": ans["score"],
-                "max_score": 3,
-            }
-            for idx, (q_item, ans) in enumerate(zip(questions, answers))
-        ]
-        await db.save_result(
-            user_id=callback.from_user.id,
-            username=callback.from_user.username,
-            full_name=data["full_name"],
-            test_type="LEADERSHIP",
-            result_code=result["code"],
-            scales_data=result["scales"],
-            answers_data=answers_detail,
-        )
-
-        user_text = format_leadership_user_result(result)
-        await state.clear()
-        await safe_edit_text(callback.message, user_text, reply_markup=after_test_kb())
-        await callback.answer("Тест завершён!")
-
-        admin_text = format_leadership_admin_report(
-            full_name=data["full_name"],
-            username=callback.from_user.username,
-            user_id=callback.from_user.id,
-            result=result,
-        )
-        await send_report_to_admins(bot, admin_ids, admin_text)
-
-        ai_portrait = await generate_leadership_ai_portrait(
-            api_key=gemini_api_key,
-            full_name=data["full_name"],
-            result=result,
-            questions=questions,
-            answers=answers,
-        )
-        if ai_portrait:
-            ai_header = (
-                f"🤖 <b>ИИ-РАЗБОР (УПРАВЛЕНЧЕСКИЙ ПОТЕНЦИАЛ): "
-                f"{html.escape(data['full_name'])}</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
-            )
-            await send_report_to_admins(
-                bot,
-                admin_ids,
-                ai_header + ai_portrait,
-                reply_markup=short_summary_kb(callback.from_user.id, "LEADERSHIP"),
-            )
-
-
-@router.callback_query(TestFlow.in_leadership_test, F.data == "test:back")
-async def cb_leadership_back(callback: CallbackQuery, state: FSMContext) -> None:
-    data = await state.get_data()
-    current_idx = data["q_index"]
-    answers: list[dict] = data["answers"]
-
-    if current_idx > 0:
-        prev_idx = current_idx - 1
-        if answers:
-            answers.pop()
-        await state.update_data(q_index=prev_idx, answers=answers)
-        await safe_edit_text(
-            callback.message,
-            build_leadership_question_text(prev_idx),
-            reply_markup=leadership_question_kb(prev_idx),
-        )
-    await callback.answer()
+    block_idx = 
