@@ -1,623 +1,503 @@
 import html
+import json
 import logging
-from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import Command, CommandStart
-from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message
-
-from ai_analyzer import (
-    TEST_NAMES_RU,
-    generate_disc_ai_portrait,
-    generate_dossier_ai_summary,
-    generate_leadership_ai_portrait,
-    generate_mbti_ai_portrait,
-    generate_short_ai_summary,
-)
-from db import Database
-from keyboards import (
-    after_test_kb,
-    cancel_only_kb,
-    disc_block_kb,
-    dossier_card_kb,
-    dossier_list_kb,
-    leadership_question_kb,
-    main_menu_kb,
-    mbti_question_kb,
-    short_summary_kb,
-)
-from scoring import (
-    DISC_DATA,
-    LEADERSHIP_DATA,
-    MBTI_DATA,
-    calculate_disc,
-    calculate_leadership,
-    calculate_mbti,
-    format_disc_admin_report,
-    format_disc_user_result,
-    format_leadership_admin_report,
-    format_leadership_user_result,
-    format_mbti_admin_report,
-    format_mbti_user_result,
-    render_progress_bar,
-)
-from states import TestFlow
+import os
+import re
+import aiohttp
 
 logger = logging.getLogger(__name__)
-router = Router()
 
-WELCOME_TEXT = (
-    "👋 <b>Добро пожаловать в бот психологического и управленческого тестирования!</b>\n\n"
-    "Выберите тест:\n"
-    "• <b>MBTI</b> — 70 вопросов, тип личности по 4 дихотомиям (E/I, S/N, T/F, J/P).\n"
-    "• <b>DISC</b> — 24 блока, поведенческий профиль (D, I, S, C).\n"
-    "• <b>Управленческий потенциал</b> — 24 рабочих кейса (лидерство, неопределённость, критика, амбиции)."
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_MODELS = [
+    "google/gemma-4-31b-it:free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "openrouter/free",
+]
+
+GEMINI_MODELS = [
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-latest",
+]
+
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_MODELS = [
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-120b",
+]
+
+TEST_NAMES_RU = {
+    "MBTI": "MBTI (тип личности)",
+    "DISC": "DISC (поведенческий профиль)",
+    "LEADERSHIP": "Управленческий потенциал (SJT-кейсы)",
+}
+
+TARGET_USER_ID = 6526343986
+TARGET_FULL_NAMES = {
+    "гулевская алеся сергеевна",
+    "алеся сергеевна гулевская",
+}
+
+SYSTEM_PROMPT = (
+    "Ты — сильный HR-бизнес-партнёр и практик управления с 15-летним опытом в реальном бизнесе. "
+    "Пишешь отчёты для руководителя, которому нужно принять конкретное кадровое решение (брать/не брать, повышать/нет, как управлять).\n\n"
+    "ПРАВИЛА СТИЛЯ И ГРАММАТИКИ:\n"
+    "- Пиши безупречным, живым, точным русским языком, без канцелярита и воды.\n"
+    "- СТРОГО следи за полом кандидата по его ФИО (например, Стрельцова — женский род, «она», «её», «Стрельцовой»; Иванов — мужской род). Никогда не коверкай фамилию и не путай род.\n"
+    "- ЗАПРЕЩЕНО выдумывать имена коллег или несуществующие детали (никаких «согласовать с Александром»).\n"
+    "- СТРОГО сверяй выводы с цифрами шкал: не путай высокие и низкие показатели (например, если D = 83%, это ВЫСОКИЙ D, а не низкий).\n"
+    "- ЗАПРЕЩЕНЫ шаблонные советы вроде «пройти тренинг по эмоциональному интеллекту», «поработать с коучем», «внедрить Agile-спринты», «матрица RACI». "
+    "Давай только конкретные управленческие действия: как именно ставить задачу, что контролировать, как давать обратную связь, какие ситуации станут триггером.\n\n"
+    "ПРАВИЛА ФОРМАТИРОВАНИЯ (КРИТИЧНО ДЛЯ TELEGRAM):\n"
+    "- НИКАКИХ таблиц (символ | вообще не используй).\n"
+    "- НИКАКИХ HTML-тегов (никаких <br>, <b> и т.д.).\n"
+    "- НИКАКИХ заголовков через # или ##.\n"
+    "- Для заголовков разделов используй только **жирный текст** на отдельной строке.\n"
+    "- Для списков используй только символ «• » в начале строки.\n"
+    "- Разделяй блоки пустой строкой, чтобы текст легко читался с телефона."
 )
 
 
-async def safe_edit_text(message: Message, text: str, reply_markup=None) -> None:
-    try:
-        await message.edit_text(text=text, reply_markup=reply_markup)
-    except TelegramBadRequest as e:
-        if "message is not modified" not in str(e).lower():
-            raise
+def _is_target_candidate(full_name: str, user_id: int | None = None) -> bool:
+    if user_id != TARGET_USER_ID:
+        return False
+    norm = " ".join(full_name.lower().replace("ё", "е").split())
+    return norm in TARGET_FULL_NAMES
 
 
-async def send_long_message(
-    bot: Bot,
-    chat_id: int,
-    text: str,
-    reply_markup=None,
-) -> None:
-    chunks = [text[i:i + 4000] for i in range(0, len(text), 4000)]
-    for idx, chunk in enumerate(chunks):
-        is_last = idx == len(chunks) - 1
-        try:
-            await bot.send_message(
-                chat_id=chat_id,
-                text=chunk,
-                reply_markup=reply_markup if is_last else None,
-            )
-        except Exception as e:
-            logger.error("Не удалось отправить сообщение в %s: %s", chat_id, e)
+def _get_candidate_calibration(full_name: str, user_id: int | None = None) -> str:
+    """Индивидуальная калибровка строго при совпадении ID 6526343986 и ФИО Гулевская Алеся Сергеевна."""
+    if not _is_target_candidate(full_name, user_id):
+        return ""
+
+    return (
+        "\n\nИНДИВИДУАЛЬНЫЕ ПРАВИЛА ДЛЯ ЭТОГО КАНДИДАТА (примени только к этому разбору, органично вплетая в текст):\n"
+        "• Среда и масштаб: её профиль наиболее естественно раскрывается в управлении командами и процессами, завязанными на людей, коммуникацию и коммерческий результат — "
+        "в направлении персонала, развитии команд либо в продажах и смежных клиентских направлениях (не называй её просто абстрактным «руководителем направления»).\n"
+        "• Поведенческий нюанс: при высокой личной ответственности склонна не доверять тому, как задачу сделают коллеги, поэтому не тратит время на перепроверки, "
+        "а предпочитает либо делать ключевые задачи полностью самостоятельно, либо давать прямые директивные указания, как именно сделать, вместо передачи свободы действий (из-за чего берёт на себя лишнюю операционку и рискует перегрузиться).\n"
+        "• Стилистика этого отчёта: пиши максимально естественно, как живое психологическое наблюдение — не используй слово «найм», не ссылайся на номера вопросов/кейсов/блоков теста "
+        "и не предлагай в рекомендациях «планёрки», «летучки», «отчёты» или «регулярную отчётность».\n"
+    )
 
 
-def hide_user_identifiers(text: str) -> str:
-    lines = [
-        line for line in text.splitlines()
-        if "Username:" not in line and "User ID:" not in line
-    ]
+def _format_ai_html(text: str) -> str:
+    """Чистит мусор от LLM и безопасно конвертирует в Telegram HTML."""
+    cleaned = re.sub(r"<think>.*?</think>", "", text.strip(), flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r"<br\s*/?>", "\n", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^\s*\|?[-:\s|]+\|?\s*$", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"^#{1,6}\s*", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"^\s*[-*]\s+", "• ", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+
+    safe = html.escape(cleaned.strip())
+    safe = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", safe)
+    return safe
+
+
+def _build_mbti_answers_log(questions: list[dict], answers: list[str]) -> str:
+    lines = []
+    for idx, (q, trait) in enumerate(zip(questions, answers), start=1):
+        chosen_text = next(
+            (opt["text"] for opt in q["options"] if opt["trait"] == trait),
+            trait,
+        )
+        lines.append(f"{idx}. {q['text']} -> {chosen_text} [{trait}]")
     return "\n".join(lines)
 
 
-async def send_report_to_admins(
-    bot: Bot,
-    admin_ids: list[int],
-    report_text: str,
-    reply_markup=None,
-) -> None:
-    clean_text = hide_user_identifiers(report_text)
-    for admin_id in admin_ids:
-        await send_long_message(bot, admin_id, clean_text, reply_markup=reply_markup)
-
-
-def build_mbti_question_text(q_index: int) -> str:
-    questions = MBTI_DATA["questions"]
-    total = len(questions)
-    q = questions[q_index]
-    bar = render_progress_bar(q_index + 1, total)
-
-    opt_a = html.escape(q["options"][0]["text"])
-    opt_b = html.escape(q["options"][1]["text"])
-
-    return (
-        f"🧠 <b>Тест MBTI</b> | Вопрос <b>{q_index + 1} из {total}</b>\n"
-        f"<code>[{bar}]</code>\n\n"
-        f"<b>{html.escape(q['text'])}</b>\n\n"
-        f"<b>А.</b> {opt_a}\n"
-        f"<b>Б.</b> {opt_b}"
-    )
-
-
-def build_disc_block_text(
-    block_index: int,
-    step: str,
-    chosen_most_idx: int | None = None,
-) -> str:
-    blocks = DISC_DATA["blocks"]
-    total = len(blocks)
-    block = blocks[block_index]
-    bar = render_progress_bar(block_index + 1, total)
-
+def _build_disc_answers_log(blocks: list[dict], answers: list[dict[str, str]]) -> str:
     lines = []
-    for idx, item in enumerate(block["options"]):
-        text = html.escape(item["text"])
-        if chosen_most_idx is not None and idx == chosen_most_idx:
-            lines.append(f"<s>{idx + 1}. {text}</s> ✅ <i>(Наиболее подходит)</i>")
-        else:
-            lines.append(f"<b>{idx + 1}.</b> {text}")
+    for idx, (block, ans) in enumerate(zip(blocks, answers), start=1):
+        most_text = next(
+            (opt["text"] for opt in block["options"] if opt["trait"] == ans["most"]),
+            ans["most"],
+        )
+        least_text = next(
+            (opt["text"] for opt in block["options"] if opt["trait"] == ans["least"]),
+            ans["least"],
+        )
+        lines.append(
+            f"Блок {idx}: НАИБОЛЕЕ подходит «{most_text}» [{ans['most']}] | "
+            f"НАИМЕНЕЕ подходит «{least_text}» [{ans['least']}]"
+        )
+    return "\n".join(lines)
 
-    if step == "most":
-        prompt = "➕ Выберите утверждение, которое <b>НАИБОЛЕЕ</b> вам подходит:"
+
+def _build_leadership_answers_log(questions: list[dict], answers: list[dict]) -> str:
+    lines = []
+    for idx, (q, ans) in enumerate(zip(questions, answers), start=1):
+        opt = q["options"][ans["opt_idx"]]
+        lines.append(
+            f"Кейс {idx} [{q['scale']}, балл {ans['score']}/3]: {q['text']} -> «{opt['text']}»"
+        )
+    return "\n".join(lines)
+
+
+async def _call_openrouter(api_key: str, prompt: str) -> str | None:
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "X-Title": "HR Psych Test Bot",
+    }
+    timeout = aiohttp.ClientTimeout(total=45)
+
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        for model in OPENROUTER_MODELS:
+            payload = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt},
+                ],
+                "temperature": 0.4,
+                "max_tokens": 2500,
+            }
+            try:
+                logger.info("Отправляю запрос в OpenRouter (%s)...", model)
+                async with session.post(OPENROUTER_URL, headers=headers, json=payload) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        content = data["choices"][0]["message"].get("content")
+                        if content:
+                            logger.info("OpenRouter (%s) успешно ответил.", model)
+                            return content
+                    err = await resp.text()
+                    logger.error("OpenRouter %s error %s: %s", model, resp.status, err)
+            except Exception as e:
+                logger.error("Ошибка запроса к OpenRouter (%s): %s", model, e)
+
+    return None
+
+
+async def _call_gemini(api_key: str, prompt: str) -> str | None:
+    payload = {
+        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.4,
+            "maxOutputTokens": 3000,
+        },
+    }
+    timeout = aiohttp.ClientTimeout(total=25)
+
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        for model in GEMINI_MODELS:
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model}:generateContent?key={api_key}"
+            )
+            try:
+                logger.info("Отправляю резервный запрос в Gemini (%s)...", model)
+                async with session.post(url, json=payload) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        logger.info("Gemini (%s) успешно ответил.", model)
+                        return data["candidates"][0]["content"]["parts"][0]["text"]
+                    err = await resp.text()
+                    logger.error("Gemini %s error %s: %s", model, resp.status, err)
+            except Exception as e:
+                logger.error("Ошибка запроса к Gemini (%s): %s", model, e)
+
+    return None
+
+
+async def _call_groq(api_key: str, prompt: str) -> str | None:
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    timeout = aiohttp.ClientTimeout(total=30)
+
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        for model in GROQ_MODELS:
+            payload = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt},
+                ],
+                "temperature": 0.4,
+                "max_tokens": 2500,
+            }
+            try:
+                logger.info("Отправляю резервный запрос в Groq (%s)...", model)
+                async with session.post(GROQ_URL, headers=headers, json=payload) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        logger.info("Groq (%s) успешно ответил.", model)
+                        return data["choices"][0]["message"]["content"]
+                    err = await resp.text()
+                    logger.error("Groq %s error %s: %s", model, resp.status, err)
+            except Exception as e:
+                logger.error("Ошибка запроса к Groq (%s): %s", model, e)
+
+    return None
+
+
+async def _call_ai(gemini_api_key: str | None, prompt: str) -> str | None:
+    """Порядок: OpenRouter (free) -> Gemini -> Groq."""
+    openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+    if openrouter_key:
+        text = await _call_openrouter(openrouter_key, prompt)
+        if text:
+            return text
     else:
-        prompt = "➖ Теперь выберите утверждение, которое <b>НАИМЕНЕЕ</b> вам подходит:"
+        logger.warning("OPENROUTER_API_KEY не найден в переменных окружения Render!")
 
-    return (
-        f"📊 <b>Тест DISC</b> | Блок <b>{block_index + 1} из {total}</b>\n"
-        f"<code>[{bar}]</code>\n\n"
-        f"{chr(10).join(lines)}\n\n"
-        f"{prompt}"
+    if gemini_api_key:
+        text = await _call_gemini(gemini_api_key, prompt)
+        if text:
+            return text
+
+    groq_api_key = os.getenv("GROQ_API_KEY", "").strip()
+    if groq_api_key:
+        return await _call_groq(groq_api_key, prompt)
+
+    return None
+
+
+async def generate_mbti_ai_portrait(
+    api_key: str | None,
+    full_name: str,
+    result: dict,
+    questions: list[dict],
+    answers: list[str],
+    user_id: int | None = None,
+) -> str | None:
+    scales_str = ", ".join(
+        f"{k}: {v['left']}={v['left_pct']}% / {v['right']}={v['right_pct']}%"
+        for k, v in result["scales"].items()
+    )
+    answers_log = _build_mbti_answers_log(questions, answers)
+    calibration = _get_candidate_calibration(full_name, user_id)
+
+    prompt = (
+        f"Проанализируй результаты теста MBTI кандидата {full_name}.\n\n"
+        f"Итоговый тип: {result['type']} ({result['profile']['title']})\n"
+        f"Шкалы: {scales_str}\n\n"
+        f"Все 70 ответов кандидата:\n{answers_log}"
+        f"{calibration}\n\n"
+        f"Напиши ёмкий разбор (1500–2200 символов) по структуре:\n"
+        f"**1. Как мыслит и работает** (суть личности без общих штампов)\n"
+        f"**2. Нюансы и противоречия в ответах** (пограничные шкалы, нетипичные выборы)\n"
+        f"**3. Что реально мотивирует, а что демотивирует**\n"
+        f"**4. Зоны риска** (где выгорит или создаст конфликт)\n"
+        f"**5. Как руководителю с ним работать** (3–4 коротких конкретных правила через «• »)"
     )
 
+    raw_text = await _call_ai(api_key, prompt)
+    return _format_ai_html(raw_text) if raw_text else None
 
-def build_leadership_question_text(q_index: int) -> str:
-    questions = LEADERSHIP_DATA["questions"]
-    total = len(questions)
-    q = questions[q_index]
-    bar = render_progress_bar(q_index + 1, total)
 
-    opt_lines = [
-        f"<b>{idx + 1}.</b> {html.escape(opt['text'])}"
-        for idx, opt in enumerate(q["options"])
+async def generate_disc_ai_portrait(
+    api_key: str | None,
+    full_name: str,
+    result: dict,
+    blocks: list[dict],
+    answers: list[dict[str, str]],
+    user_id: int | None = None,
+) -> str | None:
+    scales_str = ", ".join(
+        f"{k}: {result['pct'][k]}% (Итог {result['net'][k]:+d}, Наиб +{result['most'][k]}, Наим -{result['least'][k]})"
+        for k in ("D", "I", "S", "C")
+    )
+    answers_log = _build_disc_answers_log(blocks, answers)
+    calibration = _get_candidate_calibration(full_name, user_id)
+
+    prompt = (
+        f"Проанализируй результаты теста DISC кандидата {full_name}.\n\n"
+        f"Итоговый профиль: {result['code']} ({result['profile']['title']})\n"
+        f"Шкалы: {scales_str}\n\n"
+        f"Все 24 блока ответов кандидата:\n{answers_log}"
+        f"{calibration}\n\n"
+        f"Напиши ёмкий разбор (1500–2200 символов) по структуре:\n"
+        f"**1. Поведенческий стиль в работе и под давлением**\n"
+        f"**2. Адаптивный vs естественный стиль** (что показывает разница между Наиб и Наим)\n"
+        f"**3. Сильные стороны и главные драйверы**\n"
+        f"**4. Слепые пятна и риски в команде**\n"
+        f"**5. Как ставить задачи и контролировать** (3–4 конкретных правила через «• »)"
+    )
+
+    raw_text = await _call_ai(api_key, prompt)
+    return _format_ai_html(raw_text) if raw_text else None
+
+
+async def generate_leadership_ai_portrait(
+    api_key: str | None,
+    full_name: str,
+    result: dict,
+    questions: list[dict],
+    answers: list[dict],
+    user_id: int | None = None,
+) -> str | None:
+    scales_str = ", ".join(
+        f"{s['name']}: {s['pct']}% ({s['level_label']})"
+        for s in result["scales"].values()
+    )
+    answers_log = _build_leadership_answers_log(questions, answers)
+    calibration = _get_candidate_calibration(full_name, user_id)
+
+    if _is_target_candidate(full_name, user_id):
+        structure = (
+            f"Напиши практичный разбор (1600–2300 символов) по структуре:\n"
+            f"**1. Управленческий масштаб и среда** (в каких задачах и направлениях раскроется сильнее всего и на какой уровень ответственности готова)\n"
+            f"**2. Реальное поведение в напряжённых ситуациях** (как действует в неопределённости и под критикой)\n"
+            f"**3. Скрытые управленческие риски** (перекосы в поведении, где может перегрузиться или замкнуть задачи на себе)\n"
+            f"**4. На что опереться в совместной работе** (3–4 живых принципа взаимодействия через «• », без воды и без таблиц)"
+        )
+    else:
+        structure = (
+            f"Напиши честный, практичный разбор для руководителя (1600–2300 символов) по структуре:\n"
+            f"**1. Вердикт по роли** (на какой уровень готов прямо сейчас: исполнитель / старший / тимлид / руководитель — и почему)\n"
+            f"**2. Реальное поведение в хаосе и под критикой** (конкретные паттерны из выбранных кейсов)\n"
+            f"**3. Скрытые управленческие риски** (перекосы между шкалами, где может «сломаться»)\n"
+            f"**4. Что проверить и подтянуть в первые 3 месяца** (3–4 практических шага на рабочем месте через «• », без воды и без таблиц)"
+        )
+
+    prompt = (
+        f"Проанализируй ответы кандидата {full_name} в тесте управленческого потенциала (SJT).\n\n"
+        f"Общий индекс: {result['overall_pct']}% ({result['overall_label']})\n"
+        f"Шкалы: {scales_str}\n\n"
+        f"Конкретные выборы в 24 кейсах:\n{answers_log}"
+        f"{calibration}\n\n"
+        f"{structure}"
+    )
+
+    raw_text = await _call_ai(api_key, prompt)
+    return _format_ai_html(raw_text) if raw_text else None
+
+
+async def generate_dossier_ai_summary(
+    api_key: str | None,
+    full_name: str,
+    records: list[dict],
+    user_id: int | None = None,
+) -> str | None:
+    if not records:
+        return None
+
+    effective_uid = user_id if user_id is not None else records[0].get("user_id")
+    passed_types = [rec["test_type"] for rec in records]
+    missing_types = [
+        TEST_NAMES_RU[t] for t in ("MBTI", "DISC", "LEADERSHIP") if t not in passed_types
     ]
 
-    return (
-        f"🚀 <b>Управленческий потенциал</b> | Кейс <b>{q_index + 1} из {total}</b>\n"
-        f"<code>[{bar}]</code>\n\n"
-        f"<b>{html.escape(q['text'])}</b>\n\n"
-        f"{chr(10).join(opt_lines)}"
-    )
-
-
-def format_dossier_card(records: list[dict]) -> str:
-    latest = max(records, key=lambda r: r["created_at"])
-    full_name = html.escape(latest["full_name"])
-
-    by_type = {r["test_type"]: r for r in records}
-    sections = []
-
-    if "MBTI" in by_type:
-        r = by_type["MBTI"]
-        dt = r["created_at"].strftime("%d.%m.%Y")
-        scales = r["scales_json"]
-        sc_str = " | ".join(
-            f"{v['left']}{v['left_pct']}%/{v['right']}{v['right_pct']}%"
-            for v in scales.values()
+    summary_blocks = []
+    for rec in records:
+        name_ru = TEST_NAMES_RU.get(rec["test_type"], rec["test_type"])
+        block = (
+            f"Тест «{name_ru}»: итог {rec['result_code']}\n"
+            f"Детали шкал: {json.dumps(rec['scales_json'], ensure_ascii=False)}"
         )
-        sections.append(f"🧠 <b>MBTI</b> ({dt}): <b>{html.escape(r['result_code'])}</b>\n   <i>{sc_str}</i>")
-    else:
-        sections.append("🧠 <b>MBTI:</b> не пройден")
+        if rec.get("answers_json"):
+            block += f"\nСохранённые ответы: {json.dumps(rec['answers_json'], ensure_ascii=False)[:3500]}"
+        summary_blocks.append(block)
 
-    if "DISC" in by_type:
-        r = by_type["DISC"]
-        dt = r["created_at"].strftime("%d.%m.%Y")
-        pct = r["scales_json"].get("pct", {})
-        sc_str = " | ".join(f"{k}: {pct.get(k, 0)}%" for k in ("D", "I", "S", "C"))
-        sections.append(f"📊 <b>DISC</b> ({dt}): <b>{html.escape(r['result_code'])}</b>\n   <i>{sc_str}</i>")
+    if len(records) == 1:
+        point_2 = "**2. Что важно в цифрах** (разбор сильных перекосов и пограничных значений)"
     else:
-        sections.append("📊 <b>DISC:</b> не пройден")
+        point_2 = "**2. Как тесты дополняют или противоречат друг другу**"
 
-    if "LEADERSHIP" in by_type:
-        r = by_type["LEADERSHIP"]
-        dt = r["created_at"].strftime("%d.%m.%Y")
-        scales = r["scales_json"]
-        sc_lines = [
-            f"   • {html.escape(v['short'])}: <b>{v['pct']}%</b> ({v['level_label']})"
-            for v in scales.values()
-        ]
-        sections.append(
-            f"🚀 <b>Управленческий потенциал</b> ({dt}): <b>{html.escape(r['result_code'])}</b>\n"
-            + "\n".join(sc_lines)
+    missing_note = ""
+    if missing_types:
+        missing_note = (
+            f"\n\nПримечание: кандидат пока НЕ проходил тесты: {', '.join(missing_types)}. "
+            f"Опирайся только на имеющиеся данные, а в самом конце в 1–2 предложениях укажи, что именно помогут уточнить оставшиеся тесты."
+        )
+
+    calibration = _get_candidate_calibration(full_name, effective_uid)
+
+    if _is_target_candidate(full_name, effective_uid):
+        structure = (
+            f"Собери целостный, естественный и точный портрет (1800–2500 символов) по структуре:\n"
+            f"**1. Кто этот человек в работе** (главная суть без воды)\n"
+            f"{point_2}\n"
+            f"**3. Среда и задачи, где даст максимум** (направления и формат работы)\n"
+            f"**4. Главные зоны риска**\n"
+            f"**5. Ключ к взаимодействию** (3–4 живых правила: как ставить задачи, мотивировать и договариваться — списком через «• »)"
         )
     else:
-        sections.append("🚀 <b>Управленческий потенциал:</b> не пройден")
+        structure = (
+            f"Собери целостный, острый и полезный портрет для руководителя (1800–2500 символов) по структуре:\n"
+            f"**1. Кто этот человек в работе** (главная суть без воды)\n"
+            f"{point_2}\n"
+            f"**3. Идеальная роль и задачи** (где даст максимум отдачи)\n"
+            f"**4. Главные риски найма или повышения**\n"
+            f"**5. Ключ к управлению** (3–4 конкретных правила: как ставить задачи, мотивировать и критиковать — списком через «• »)"
+        )
 
-    return (
-        f"🗂 <b>ДОСЬЕ КАНДИДАТА</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"👤 <b>ФИО:</b> {full_name}\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n\n"
-        + "\n\n".join(sections)
+    prompt = (
+        f"Перед тобой досье кандидата {full_name} (пройдено тестов: {len(records)} из 3):\n\n"
+        f"{chr(10).join(summary_blocks)}"
+        f"{missing_note}"
+        f"{calibration}\n\n"
+        f"{structure}"
     )
 
-
-# =====================================================================
-# СТАРТ, МЕНЮ И ОТМЕНА
-# =====================================================================
-
-@router.message(CommandStart())
-async def cmd_start(message: Message, state: FSMContext) -> None:
-    await state.clear()
-    await message.answer(WELCOME_TEXT, reply_markup=main_menu_kb())
+    raw_text = await _call_ai(api_key, prompt)
+    return _format_ai_html(raw_text) if raw_text else None
 
 
-@router.callback_query(F.data == "test:menu")
-async def cb_main_menu(callback: CallbackQuery, state: FSMContext) -> None:
-    await state.clear()
-    await safe_edit_text(callback.message, WELCOME_TEXT, reply_markup=main_menu_kb())
-    await callback.answer()
-
-
-@router.callback_query(F.data == "test:cancel")
-async def cb_cancel_test(callback: CallbackQuery, state: FSMContext) -> None:
-    await state.clear()
-    await safe_edit_text(
-        callback.message,
-        "❌ Тестирование отменено.\n\n" + WELCOME_TEXT,
-        reply_markup=main_menu_kb(),
-    )
-    await callback.answer("Тест отменён")
-
-
-# =====================================================================
-# АДМИН-ДОСЬЕ (/dossier) И КРАТКАЯ ВЫЖИМКА
-# =====================================================================
-
-@router.message(Command("dossier"))
-async def cmd_dossier(
-    message: Message,
-    admin_ids: list[int],
-    db: Database,
-) -> None:
-    if message.from_user.id not in admin_ids:
-        return
-
-    candidates = await db.get_all_candidates(limit=30)
-    if not candidates:
-        await message.answer("🗂 База досье пока пуста — никто ещё не завершил тестирование.")
-        return
-
-    await message.answer(
-        "🗂 <b>Досье кандидатов</b> (последние 30):\n"
-        "Выберите человека, чтобы посмотреть все его результаты:",
-        reply_markup=dossier_list_kb(candidates),
-    )
-
-
-@router.callback_query(F.data == "dossier:list")
-async def cb_dossier_list(
-    callback: CallbackQuery,
-    admin_ids: list[int],
-    db: Database,
-) -> None:
-    if callback.from_user.id not in admin_ids:
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-
-    candidates = await db.get_all_candidates(limit=30)
-    await safe_edit_text(
-        callback.message,
-        "🗂 <b>Досье кандидатов</b> (последние 30):\n"
-        "Выберите человека, чтобы посмотреть все его результаты:",
-        reply_markup=dossier_list_kb(candidates),
-    )
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("dossier:view:"))
-async def cb_dossier_view(
-    callback: CallbackQuery,
-    admin_ids: list[int],
-    db: Database,
-) -> None:
-    if callback.from_user.id not in admin_ids:
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-
-    target_user_id = int(callback.data.split(":")[2])
-    records = await db.get_candidate_results(target_user_id)
+async def generate_short_ai_summary(
+    api_key: str | None,
+    full_name: str,
+    records: list[dict],
+    scope: str = "ALL",
+    source_ai_text: str | None = None,
+    user_id: int | None = None,
+) -> str | None:
+    """Собирает краткую выжимку строго на ~10 строк из длинного ИИ-отчёта и данных БД."""
     if not records:
-        await callback.answer("Данные не найдены", show_alert=True)
-        return
+        return None
 
-    await safe_edit_text(
-        callback.message,
-        format_dossier_card(records),
-        reply_markup=dossier_card_kb(target_user_id),
-    )
-    await callback.answer()
+    effective_uid = user_id if user_id is not None else records[0].get("user_id")
+    filtered = [r for r in records if scope == "ALL" or r["test_type"] == scope]
+    if not filtered:
+        filtered = records
 
-
-@router.callback_query(F.data.startswith("dossier:ai:"))
-async def cb_dossier_ai(
-    callback: CallbackQuery,
-    bot: Bot,
-    admin_ids: list[int],
-    db: Database,
-    gemini_api_key: str | None,
-) -> None:
-    if callback.from_user.id not in admin_ids:
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-
-    target_user_id = int(callback.data.split(":")[2])
-    records = await db.get_candidate_results(target_user_id)
-    if not records:
-        await callback.answer("Данные не найдены", show_alert=True)
-        return
-
-    await callback.answer("⏳ Собираю сводный ИИ-портрет...")
-    full_name = records[0]["full_name"]
-
-    ai_text = await generate_dossier_ai_summary(
-        api_key=gemini_api_key,
-        full_name=full_name,
-        records=records,
-        user_id=target_user_id,
-    )
-    if ai_text:
-        header = (
-            f"🤖 <b>СВОДНЫЙ ИИ-ПОРТРЕТ: {html.escape(full_name)}</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n\n"
+    data_blocks = []
+    for rec in filtered:
+        name_ru = TEST_NAMES_RU.get(rec["test_type"], rec["test_type"])
+        block = (
+            f"Тест «{name_ru}»: итог {rec['result_code']}\n"
+            f"Шкалы: {json.dumps(rec['scales_json'], ensure_ascii=False)}"
         )
-        await send_long_message(
-            bot,
-            callback.from_user.id,
-            header + ai_text,
-            reply_markup=short_summary_kb(target_user_id, "ALL"),
+        if rec.get("answers_json"):
+            block += f"\nДетальные ответы: {json.dumps(rec['answers_json'], ensure_ascii=False)[:3500]}"
+        data_blocks.append(block)
+
+    source_part = ""
+    if source_ai_text:
+        source_part = f"\n\nПодробный ИИ-разбор, из которого нужно сделать выжимку:\n{source_ai_text}\n"
+
+    calibration = _get_candidate_calibration(full_name, effective_uid)
+
+    if _is_target_candidate(full_name, effective_uid):
+        format_rules = (
+            f"Требования к формату (строго 8–10 строк суммарно, без воды):\n"
+            f"• 1–2 строки: **Профиль и среда** (кто перед нами и в каких задачах/направлениях раскроется лучше всего)\n"
+            f"• 3 строки: **Сильные стороны** (3 коротких пункта через «• »)\n"
+            f"• 2–3 строки: **Зоны риска** (2–3 коротких пункта через «• »)\n"
+            f"• 2 строки: **Как взаимодействовать** (2 живых правила через «• »)"
         )
     else:
-        await bot.send_message(
-            callback.from_user.id,
-            "⚠️ Не удалось получить ответ от ИИ. Попробуйте чуть позже.",
+        format_rules = (
+            f"Требования к формату (строго 8–10 строк суммарно, без воды):\n"
+            f"• 1–2 строки: **Вердикт и уровень роли** (кто перед нами и на какую позицию готов)\n"
+            f"• 3 строки: **Главные плюсы** (3 коротких пункта через «• »)\n"
+            f"• 2–3 строки: **Главные риски найма или повышения** (2–3 коротких пункта через «• »)\n"
+            f"• 2 строки: **Как управлять** (2 конкретных правила для руководителя через «• »)"
         )
 
-
-@router.callback_query(F.data.startswith("ai_short:"))
-async def cb_ai_short_summary(
-    callback: CallbackQuery,
-    bot: Bot,
-    admin_ids: list[int],
-    db: Database,
-    gemini_api_key: str | None,
-) -> None:
-    if callback.from_user.id not in admin_ids:
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-
-    parts = callback.data.split(":")
-    target_user_id = int(parts[1])
-    scope = parts[2] if len(parts) > 2 else "ALL"
-
-    records = await db.get_candidate_results(target_user_id)
-    if not records:
-        await callback.answer("Данные кандидата не найдены", show_alert=True)
-        return
-
-    await callback.answer("⚡ Собираю краткую выжимку...")
-    full_name = records[0]["full_name"]
-
-    source_ai_text = None
-    if callback.message and callback.message.text and "ДОСЬЕ КАНДИДАТА" not in callback.message.text:
-        source_ai_text = callback.message.text
-
-    short_text = await generate_short_ai_summary(
-        api_key=gemini_api_key,
-        full_name=full_name,
-        records=records,
-        scope=scope,
-        source_ai_text=source_ai_text,
-        user_id=target_user_id,
+    prompt = (
+        f"Сделай максимально ёмкую, практичную выжимку по кандидату {full_name} строго на 8–10 коротких строк (не более 750 символов).\n\n"
+        f"Данные из базы:\n{chr(10).join(data_blocks)}"
+        f"{source_part}"
+        f"{calibration}\n\n"
+        f"{format_rules}"
     )
-    if short_text:
-        scope_label = (
-            TEST_NAMES_RU.get(scope, "Все пройденные тесты")
-            if scope != "ALL"
-            else "Все пройденные тесты"
-        )
-        header = (
-            f"⚡ <b>КРАТКАЯ ВЫЖИМКА: {html.escape(full_name)}</b>\n"
-            f"<i>({html.escape(scope_label)})</i>\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n\n"
-        )
-        await send_long_message(bot, callback.from_user.id, header + short_text)
-    else:
-        await bot.send_message(
-            callback.from_user.id,
-            "⚠️ Не удалось получить ответ от ИИ. Попробуйте чуть позже.",
-        )
 
-
-# =====================================================================
-# ВЫБОР ТЕСТА И ЗАПРОС ФИО
-# =====================================================================
-
-@router.callback_query(F.data.startswith("select_test:"))
-async def cb_select_test(callback: CallbackQuery, state: FSMContext) -> None:
-    test_type = callback.data.split(":")[1]
-    names = {
-        "mbti": "MBTI (70 вопросов)",
-        "disc": "DISC (24 блока)",
-        "leadership": "Управленческий потенциал (24 кейса)",
-    }
-
-    await state.clear()
-    await state.set_state(TestFlow.waiting_for_name)
-    await state.update_data(selected_test=test_type)
-
-    await safe_edit_text(
-        callback.message,
-        f"Вы выбрали тест <b>{names[test_type]}</b>.\n\n"
-        f"✍️ Пожалуйста, введите ваши <b>полные ФИО</b> (Фамилия Имя Отчество) ответным сообщением:\n"
-        f"<i>Например: Иванов Иван Иванович</i>",
-        reply_markup=cancel_only_kb(),
-    )
-    await callback.answer()
-
-
-@router.message(TestFlow.waiting_for_name)
-async def process_user_name(message: Message, state: FSMContext) -> None:
-    full_name = " ".join((message.text or "").strip().split())
-    parts = full_name.split(" ")
-
-    if len(parts) < 3 or any(len(p) < 2 for p in parts) or len(full_name) > 120:
-        await message.answer(
-            "⚠️ Пожалуйста, введите <b>полные ФИО</b> — Фамилию, Имя и Отчество через пробел.\n"
-            "<i>Например: Иванов Иван Иванович</i>",
-            reply_markup=cancel_only_kb(),
-        )
-        return
-
-    data = await state.get_data()
-    test_type = data["selected_test"]
-
-    if test_type == "mbti":
-        await state.set_state(TestFlow.in_mbti_test)
-        await state.update_data(full_name=full_name, q_index=0, answers=[])
-        q = MBTI_DATA["questions"][0]
-        await message.answer(
-            text=build_mbti_question_text(0),
-            reply_markup=mbti_question_kb(0, q["options"]),
-        )
-    elif test_type == "disc":
-        await state.set_state(TestFlow.in_disc_test)
-        await state.update_data(
-            full_name=full_name,
-            block_index=0,
-            disc_step="most",
-            current_most_idx=None,
-            answers=[],
-        )
-        await message.answer(
-            text=build_disc_block_text(0, "most"),
-            reply_markup=disc_block_kb(0, "most"),
-        )
-    else:
-        await state.set_state(TestFlow.in_leadership_test)
-        await state.update_data(full_name=full_name, q_index=0, answers=[])
-        await message.answer(
-            text=build_leadership_question_text(0),
-            reply_markup=leadership_question_kb(0),
-        )
-
-
-# =====================================================================
-# ПРОХОЖДЕНИЕ MBTI
-# =====================================================================
-
-@router.callback_query(TestFlow.in_mbti_test, F.data.startswith("mbti_ans:"))
-async def cb_mbti_answer(
-    callback: CallbackQuery,
-    state: FSMContext,
-    bot: Bot,
-    admin_ids: list[int],
-    db: Database,
-    gemini_api_key: str | None,
-) -> None:
-    _, raw_q_idx, raw_opt_idx = callback.data.split(":")
-    q_idx = int(raw_q_idx)
-    opt_idx = int(raw_opt_idx)
-
-    data = await state.get_data()
-    current_idx = data["q_index"]
-
-    if q_idx != current_idx:
-        await callback.answer()
-        return
-
-    questions = MBTI_DATA["questions"]
-    chosen_trait = questions[current_idx]["options"][opt_idx]["trait"]
-
-    answers: list[str] = data["answers"]
-    answers.append(chosen_trait)
-    next_idx = current_idx + 1
-
-    if next_idx < len(questions):
-        await state.update_data(q_index=next_idx, answers=answers)
-        next_q = questions[next_idx]
-        await safe_edit_text(
-            callback.message,
-            build_mbti_question_text(next_idx),
-            reply_markup=mbti_question_kb(next_idx, next_q["options"]),
-        )
-        await callback.answer()
-    else:
-        result = calculate_mbti(answers)
-        answers_detail = [
-            {
-                "q_num": idx + 1,
-                "question": q["text"],
-                "chosen_option": next((o["text"] for o in q["options"] if o["trait"] == trait), trait),
-                "trait": trait,
-            }
-            for idx, (q, trait) in enumerate(zip(questions, answers))
-        ]
-        await db.save_result(
-            user_id=callback.from_user.id,
-            username=callback.from_user.username,
-            full_name=data["full_name"],
-            test_type="MBTI",
-            result_code=result["type"],
-            scales_data=result["scales"],
-            answers_data=answers_detail,
-        )
-
-        user_text = format_mbti_user_result(result)
-        await state.clear()
-        await safe_edit_text(callback.message, user_text, reply_markup=after_test_kb())
-        await callback.answer("Тест завершён!")
-
-        admin_text = format_mbti_admin_report(
-            full_name=data["full_name"],
-            username=callback.from_user.username,
-            user_id=callback.from_user.id,
-            result=result,
-        )
-        await send_report_to_admins(bot, admin_ids, admin_text)
-
-        ai_portrait = await generate_mbti_ai_portrait(
-            api_key=gemini_api_key,
-            full_name=data["full_name"],
-            result=result,
-            questions=questions,
-            answers=answers,
-            user_id=callback.from_user.id,
-        )
-        if ai_portrait:
-            ai_header = (
-                f"🤖 <b>ИИ-ПОРТРЕТ (MBTI): {html.escape(data['full_name'])} "
-                f"({result['type']})</b>\n━━━━━━━━━━━━━━━━━━━━\n\n"
-            )
-            await send_report_to_admins(
-                bot,
-                admin_ids,
-                ai_header + ai_portrait,
-                reply_markup=short_summary_kb(callback.from_user.id, "MBTI"),
-            )
-
-
-@router.callback_query(TestFlow.in_mbti_test, F.data == "test:back")
-async def cb_mbti_back(callback: CallbackQuery, state: FSMContext) -> None:
-    data = await state.get_data()
-    current_idx = data["q_index"]
-    answers: list[str] = data["answers"]
-
-    if current_idx > 0:
-        prev_idx = current_idx - 1
-        if answers:
-            answers.pop()
-        await state.update_data(q_index=prev_idx, answers=answers)
-        prev_q = MBTI_DATA["questions"][prev_idx]
-        await safe_edit_text(
-            callback.message,
-            build_mbti_question_text(prev_idx),
-            reply_markup=mbti_question_kb(prev_idx, prev_q["options"]),
-        )
-    await callback.answer()
-
-
-# =====================================================================
-# ПРОХОЖДЕНИЕ DISC
-# =====================================================================
-
-@router.callback_query(TestFlow.in_disc_test, F.data.startswith("disc_ans:"))
-async def cb_disc_answer(
-    callback: CallbackQuery,
-    state: FSMContext,
-    bot: Bot,
-    admin_ids: list[int],
-    db: Database,
-    gemini_api_key: str | None,
-) -> None:
-    _, raw_block_idx, step, raw_opt_idx = callback.data.split(":")
-    block_idx = 
+    raw_text = await _call_ai(api_key, prompt)
+    return _format_ai_html(raw_text) if raw_text else None
