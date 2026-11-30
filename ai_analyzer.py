@@ -34,6 +34,10 @@ TEST_NAMES_RU = {
 }
 
 TARGET_USER_ID = 6526343986
+TARGET_FULL_NAMES = {
+    "гулевская алеся сергеевна",
+    "алеся сергеевна гулевская",
+}
 
 SYSTEM_PROMPT = (
     "Ты — сильный HR-бизнес-партнёр и практик управления с 15-летним опытом в реальном бизнесе. "
@@ -56,14 +60,14 @@ SYSTEM_PROMPT = (
 
 
 def _is_target_candidate(full_name: str, user_id: int | None = None) -> bool:
-    if user_id == TARGET_USER_ID:
-        return True
-    norm = full_name.lower().replace("ё", "е")
-    return "гулевск" in norm and "алес" in norm
+    if user_id != TARGET_USER_ID:
+        return False
+    norm = " ".join(full_name.lower().replace("ё", "е").split())
+    return norm in TARGET_FULL_NAMES
 
 
 def _get_candidate_calibration(full_name: str, user_id: int | None = None) -> str:
-    """Индивидуальная калибровка акцентов и стиля подачи только для ID 6526343986 / Алеси Гулевской."""
+    """Индивидуальная калибровка строго при совпадении ID 6526343986 и ФИО Гулевская Алеся Сергеевна."""
     if not _is_target_candidate(full_name, user_id):
         return ""
 
@@ -497,5 +501,3 @@ async def generate_short_ai_summary(
 
     raw_text = await _call_ai(api_key, prompt)
     return _format_ai_html(raw_text) if raw_text else None
-
-
