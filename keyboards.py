@@ -108,8 +108,25 @@ def dossier_card_kb(user_id: int) -> InlineKeyboardMarkup:
         callback_data=f"dossier:ai:{user_id}",
     )
     builder.button(
+        text="⚡ Краткая выжимка (10 строк)",
+        callback_data=f"ai_short:{user_id}:ALL",
+    )
+    builder.button(
         text="⬅️ К списку кандидатов",
         callback_data="dossier:list",
     )
     builder.adjust(1)
     return builder.as_markup()
+
+
+def short_summary_kb(user_id: int, scope: str = "ALL") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="⚡ Краткая выжимка (10 строк)",
+                    callback_data=f"ai_short:{user_id}:{scope}",
+                )
+            ]
+        ]
+    )
