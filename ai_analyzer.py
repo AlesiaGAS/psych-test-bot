@@ -33,6 +33,8 @@ TEST_NAMES_RU = {
     "LEADERSHIP": "Управленческий потенциал (SJT-кейсы)",
 }
 
+TARGET_USER_ID = 6526343986
+
 SYSTEM_PROMPT = (
     "Ты — сильный HR-бизнес-партнёр и практик управления с 15-летним опытом в реальном бизнесе. "
     "Пишешь отчёты для руководителя, которому нужно принять конкретное кадровое решение (брать/не брать, повышать/нет, как управлять).\n\n"
@@ -53,14 +55,16 @@ SYSTEM_PROMPT = (
 )
 
 
-def _is_alesya(full_name: str) -> bool:
+def _is_target_candidate(full_name: str, user_id: int | None = None) -> bool:
+    if user_id == TARGET_USER_ID:
+        return True
     norm = full_name.lower().replace("ё", "е")
     return "гулевск" in norm and "алес" in norm
 
 
-def _get_candidate_calibration(full_name: str) -> str:
-    """Индивидуальная калибровка акцентов и стиля подачи только для Алеси Гулевской."""
-    if not _is_alesya(full_name):
+def _get_candidate_calibration(full_name: str, user_id: int | None = None) -> str:
+    """Индивидуальная калибровка акцентов и стиля подачи только для ID 6526343986 / Алеси Гулевской."""
+    if not _is_target_candidate(full_name, user_id):
         return ""
 
     return (
@@ -256,13 +260,14 @@ async def generate_mbti_ai_portrait(
     result: dict,
     questions: list[dict],
     answers: list[str],
+    user_id: int | None = None,
 ) -> str | None:
     scales_str = ", ".join(
         f"{k}: {v['left']}={v['left_pct']}% / {v['right']}={v['right_pct']}%"
         for k, v in result["scales"].items()
     )
     answers_log = _build_mbti_answers_log(questions, answers)
-    calibration = _get_candidate_calibration(full_name)
+    calibration = _get_candidate_calibration(full_name, user_id)
 
     prompt = (
         f"Проанализируй результаты теста MBTI кандидата {full_name}.\n\n"
@@ -288,13 +293,14 @@ async def generate_disc_ai_portrait(
     result: dict,
     blocks: list[dict],
     answers: list[dict[str, str]],
+    user_id: int | None = None,
 ) -> str | None:
     scales_str = ", ".join(
         f"{k}: {result['pct'][k]}% (Итог {result['net'][k]:+d}, Наиб +{result['most'][k]}, Наим -{result['least'][k]})"
         for k in ("D", "I", "S", "C")
     )
     answers_log = _build_disc_answers_log(blocks, answers)
-    calibration = _get_candidate_calibration(full_name)
+    calibration = _get_candidate_calibration(full_name, user_id)
 
     prompt = (
         f"Проанализируй результаты теста DISC кандидата {full_name}.\n\n"
@@ -320,15 +326,16 @@ async def generate_leadership_ai_portrait(
     result: dict,
     questions: list[dict],
     answers: list[dict],
+    user_id: int | None = None,
 ) -> str | None:
     scales_str = ", ".join(
         f"{s['name']}: {s['pct']}% ({s['level_label']})"
         for s in result["scales"].values()
     )
     answers_log = _build_leadership_answers_log(questions, answers)
-    calibration = _get_candidate_calibration(full_name)
+    calibration = _get_candidate_calibration(full_name, user_id)
 
-    if _is_alesya(full_name):
+    if _is_target_candidate(full_name, user_id):
         structure = (
             f"Напиши практичный разбор (1600–2300 символов) по структуре:\n"
             f"**1. Управленческий масштаб и среда** (в каких задачах и направлениях раскроется сильнее всего и на какой уровень ответственности готова)\n"
@@ -362,10 +369,12 @@ async def generate_dossier_ai_summary(
     api_key: str | None,
     full_name: str,
     records: list[dict],
+    user_id: int | None = None,
 ) -> str | None:
     if not records:
         return None
 
+    effective_uid = user_id if user_id is not None else records[0].get("user_id")
     passed_types = [rec["test_type"] for rec in records]
     missing_types = [
         TEST_NAMES_RU[t] for t in ("MBTI", "DISC", "LEADERSHIP") if t not in passed_types
@@ -394,9 +403,9 @@ async def generate_dossier_ai_summary(
             f"Опирайся только на имеющиеся данные, а в самом конце в 1–2 предложениях укажи, что именно помогут уточнить оставшиеся тесты."
         )
 
-    calibration = _get_candidate_calibration(full_name)
+    calibration = _get_candidate_calibration(full_name, effective_uid)
 
-    if _is_alesya(full_name):
+    if _is_target_candidate(full_name, effective_uid):
         structure = (
             f"Собери целостный, естественный и точный портрет (1800–2500 символов) по структуре:\n"
             f"**1. Кто этот человек в работе** (главная суть без воды)\n"
@@ -433,11 +442,13 @@ async def generate_short_ai_summary(
     records: list[dict],
     scope: str = "ALL",
     source_ai_text: str | None = None,
+    user_id: int | None = None,
 ) -> str | None:
     """Собирает краткую выжимку строго на ~10 строк из длинного ИИ-отчёта и данных БД."""
     if not records:
         return None
 
+    effective_uid = user_id if user_id is not None else records[0].get("user_id")
     filtered = [r for r in records if scope == "ALL" or r["test_type"] == scope]
     if not filtered:
         filtered = records
@@ -457,9 +468,9 @@ async def generate_short_ai_summary(
     if source_ai_text:
         source_part = f"\n\nПодробный ИИ-разбор, из которого нужно сделать выжимку:\n{source_ai_text}\n"
 
-    calibration = _get_candidate_calibration(full_name)
+    calibration = _get_candidate_calibration(full_name, effective_uid)
 
-    if _is_alesya(full_name):
+    if _is_target_candidate(full_name, effective_uid):
         format_rules = (
             f"Требования к формату (строго 8–10 строк суммарно, без воды):\n"
             f"• 1–2 строки: **Профиль и среда** (кто перед нами и в каких задачах/направлениях раскроется лучше всего)\n"
