@@ -21,16 +21,17 @@ class Database:
                     test_type VARCHAR(20) NOT NULL,
                     result_code VARCHAR(32) NOT NULL,
                     scales_json JSONB NOT NULL,
+                    answers_json JSONB,
                     created_at TIMESTAMPTZ DEFAULT NOW()
                 );
                 """
             )
-            # Расширяем колонки, если таблица была создана ранее
             await conn.execute(
                 """
                 ALTER TABLE test_results
                     ALTER COLUMN test_type TYPE VARCHAR(20),
-                    ALTER COLUMN result_code TYPE VARCHAR(32);
+                    ALTER COLUMN result_code TYPE VARCHAR(32),
+                    ADD COLUMN IF NOT EXISTS answers_json JSONB;
                 """
             )
 
@@ -46,6 +47,7 @@ class Database:
         test_type: str,
         result_code: str,
         scales_data: dict,
+        answers_data: list | dict | None = None,
     ) -> None:
         if not self._pool:
             return
@@ -53,8 +55,8 @@ class Database:
             await conn.execute(
                 """
                 INSERT INTO test_results
-                    (user_id, username, full_name, test_type, result_code, scales_json)
-                VALUES ($1, $2, $3, $4, $5, $6::jsonb);
+                    (user_id, username, full_name, test_type, result_code, scales_json, answers_json)
+                VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb);
                 """,
                 user_id,
                 username,
@@ -62,6 +64,7 @@ class Database:
                 test_type,
                 result_code,
                 json.dumps(scales_data, ensure_ascii=False),
+                json.dumps(answers_data, ensure_ascii=False) if answers_data is not None else None,
             )
 
     async def get_all_candidates(self, limit: int = 30) -> list[dict[str, Any]]:
@@ -100,6 +103,7 @@ class Database:
                     test_type,
                     result_code,
                     scales_json,
+                    answers_json,
                     created_at
                 FROM test_results
                 WHERE user_id = $1
@@ -112,5 +116,7 @@ class Database:
                 item = dict(r)
                 if isinstance(item["scales_json"], str):
                     item["scales_json"] = json.loads(item["scales_json"])
+                if isinstance(item.get("answers_json"), str):
+                    item["answers_json"] = json.loads(item["answers_json"])
                 results.append(item)
             return results
