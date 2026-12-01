@@ -34,6 +34,18 @@ class Database:
                     ADD COLUMN IF NOT EXISTS answers_json JSONB;
                 """
             )
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS candidate_summaries (
+                    user_id BIGINT PRIMARY KEY,
+                    full_name TEXT NOT NULL,
+                    full_summary TEXT NOT NULL,
+                    short_summary TEXT,
+                    tests_fingerprint TEXT NOT NULL,
+                    updated_at TIMESTAMPTZ DEFAULT NOW()
+                );
+                """
+            )
 
     async def close(self) -> None:
         if self._pool:
@@ -120,3 +132,65 @@ class Database:
                     item["answers_json"] = json.loads(item["answers_json"])
                 results.append(item)
             return results
+
+    async def get_candidate_summary(self, user_id: int) -> dict[str, Any] | None:
+        """Возвращает запомненную полную сводку и выжимку кандидата."""
+        if not self._pool:
+            return None
+        async with self._pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT user_id, full_name, full_summary, short_summary, tests_fingerprint, updated_at
+                FROM candidate_summaries
+                WHERE user_id = $1;
+                """,
+                user_id,
+            )
+            return dict(row) if row else None
+
+    async def save_candidate_summary(
+        self,
+        user_id: int,
+        full_name: str,
+        full_summary: str,
+        tests_fingerprint: str,
+    ) -> None:
+        """Сохраняет полную сводку кандидата и сбрасывает старую выжимку."""
+        if not self._pool:
+            return
+        async with self._pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO candidate_summaries (user_id, full_name, full_summary, short_summary, tests_fingerprint, updated_at)
+                VALUES ($1, $2, $3, NULL, $4, NOW())
+                ON CONFLICT (user_id) DO UPDATE SET
+                    full_name = EXCLUDED.full_name,
+                    full_summary = EXCLUDED.full_summary,
+                    short_summary = NULL,
+                    tests_fingerprint = EXCLUDED.tests_fingerprint,
+                    updated_at = NOW();
+                """,
+                user_id,
+                full_name,
+                full_summary,
+                tests_fingerprint,
+            )
+
+    async def save_candidate_short_summary(
+        self,
+        user_id: int,
+        short_summary: str,
+    ) -> None:
+        """Сохраняет краткую выжимку, построенную по полной сводке."""
+        if not self._pool:
+            return
+        async with self._pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE candidate_summaries
+                SET short_summary = $2, updated_at = NOW()
+                WHERE user_id = $1;
+                """,
+                user_id,
+                short_summary,
+            )
