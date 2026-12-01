@@ -18,6 +18,7 @@ OPENROUTER_MODELS = [
 GEMINI_MODELS = [
     "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
+    "gemini-2.5-flash",
     "gemini-flash-latest",
 ]
 
@@ -65,6 +66,12 @@ def _format_ai_html(text: str) -> str:
     safe = html.escape(cleaned.strip())
     safe = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", safe)
     return safe
+
+
+def _strip_html(text: str) -> str:
+    """Убирает HTML-разметку перед передачей текста обратно в LLM."""
+    plain = re.sub(r"<[^>]+>", "", text)
+    return html.unescape(plain).strip()
 
 
 def _build_mbti_answers_log(questions: list[dict], answers: list[str]) -> str:
@@ -151,7 +158,7 @@ async def _call_gemini(api_key: str, prompt: str) -> str | None:
             "maxOutputTokens": 3000,
         },
     }
-    timeout = aiohttp.ClientTimeout(total=25)
+    timeout = aiohttp.ClientTimeout(total=30)
 
     async with aiohttp.ClientSession(timeout=timeout) as session:
         for model in GEMINI_MODELS:
@@ -377,7 +384,7 @@ async def generate_short_ai_summary(
     scope: str = "ALL",
     source_ai_text: str | None = None,
 ) -> str | None:
-    """Собирает краткую выжимку строго на ~10 строк из длинного ИИ-отчёта и данных БД."""
+    """Собирает краткую выжимку строго на ~10 строк из сохранённой полной сводки."""
     if not records:
         return None
 
@@ -388,28 +395,35 @@ async def generate_short_ai_summary(
     data_blocks = []
     for rec in filtered:
         name_ru = TEST_NAMES_RU.get(rec["test_type"], rec["test_type"])
-        block = (
-            f"Тест «{name_ru}»: итог {rec['result_code']}\n"
+        data_blocks.append(
+            f"Тест «{name_ru}»: итог {rec['result_code']} | "
             f"Шкалы: {json.dumps(rec['scales_json'], ensure_ascii=False)}"
         )
-        if rec.get("answers_json"):
-            block += f"\nДетальные ответы: {json.dumps(rec['answers_json'], ensure_ascii=False)[:3500]}"
-        data_blocks.append(block)
 
-    source_part = ""
     if source_ai_text:
-        source_part = f"\n\nПодробный ИИ-разбор, из которого нужно сделать выжимку:\n{source_ai_text}\n"
-
-    prompt = (
-        f"Сделай максимально ёмкую, практичную выжимку по кандидату {full_name} строго на 8–10 коротких строк (не более 750 символов).\n\n"
-        f"Данные из базы:\n{chr(10).join(data_blocks)}"
-        f"{source_part}\n"
-        f"Требования к формату (строго 8–10 строк суммарно, без воды):\n"
-        f"• 1–2 строки: **Вердикт и уровень роли** (кто перед нами и на какую позицию готов)\n"
-        f"• 3 строки: **Главные плюсы** (3 коротких пункта через «• »)\n"
-        f"• 2–3 строки: **Главные риски найма или повышения** (2–3 коротких пункта через «• »)\n"
-        f"• 2 строки: **Как управлять** (2 конкретных правила для руководителя через «• »)"
-    )
+        clean_source = _strip_html(source_ai_text)
+        prompt = (
+            f"Ниже приведён ПОЛНЫЙ ИИ-ПОРТРЕТ кандидата {full_name}.\n\n"
+            f"ПОЛНЫЙ ИИ-ПОРТРЕТ:\n{clean_source}\n\n"
+            f"Цифры для сверки:\n{chr(10).join(data_blocks)}\n\n"
+            f"ЗАДАЧА: Сожми этот полный портрет в краткую выжимку строго на 8–10 коротких строк (не более 750 символов). "
+            f"Опирайся ТОЛЬКО на тезисы, выводы, риски и правила управления из полного портрета выше — не придумывай новых фактов и не противоречь полному разбору.\n\n"
+            f"Формат (строго 8–10 строк суммарно, без воды):\n"
+            f"• 1–2 строки: **Вердикт и уровень роли** (из полного портрета)\n"
+            f"• 3 строки: **Главные плюсы** (3 коротких пункта через «• » из полного портрета)\n"
+            f"• 2–3 строки: **Главные риски найма или повышения** (2–3 коротких пункта через «• » из полного портрета)\n"
+            f"• 2 строки: **Как управлять** (2 конкретных правила через «• » из полного портрета)"
+        )
+    else:
+        prompt = (
+            f"Сделай максимально ёмкую, практичную выжимку по кандидату {full_name} строго на 8–10 коротких строк (не более 750 символов).\n\n"
+            f"Данные из базы:\n{chr(10).join(data_blocks)}\n\n"
+            f"Требования к формату (строго 8–10 строк суммарно, без воды):\n"
+            f"• 1–2 строки: **Вердикт и уровень роли** (кто перед нами и на какую позицию готов)\n"
+            f"• 3 строки: **Главные плюсы** (3 коротких пункта через «• »)\n"
+            f"• 2–3 строки: **Главные риски найма или повышения** (2–3 коротких пункта через «• »)\n"
+            f"• 2 строки: **Как управлять** (2 конкретных правила для руководителя через «• »)"
+        )
 
     raw_text = await _call_ai(api_key, prompt)
     return _format_ai_html(raw_text) if raw_text else None
