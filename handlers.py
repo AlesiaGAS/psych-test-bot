@@ -344,7 +344,6 @@ async def cb_dossier_ai(
         api_key=gemini_api_key,
         full_name=full_name,
         records=records,
-        user_id=target_user_id,
     )
     if ai_text:
         header = (
@@ -400,7 +399,6 @@ async def cb_ai_short_summary(
         records=records,
         scope=scope,
         source_ai_text=source_ai_text,
-        user_id=target_user_id,
     )
     if short_text:
         scope_label = (
@@ -574,7 +572,6 @@ async def cb_mbti_answer(
             result=result,
             questions=questions,
             answers=answers,
-            user_id=callback.from_user.id,
         )
         if ai_portrait:
             ai_header = (
@@ -713,7 +710,6 @@ async def cb_disc_answer(
             result=result,
             blocks=blocks,
             answers=answers,
-            user_id=callback.from_user.id,
         )
         if ai_portrait:
             ai_header = (
@@ -847,7 +843,6 @@ async def cb_leadership_answer(
             result=result,
             questions=questions,
             answers=answers,
-            user_id=callback.from_user.id,
         )
         if ai_portrait:
             ai_header = (
