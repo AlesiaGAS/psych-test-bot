@@ -21,10 +21,12 @@ from keyboards import (
     disc_block_kb,
     dossier_card_kb,
     dossier_list_kb,
+    full_summary_kb,
     leadership_question_kb,
     main_menu_kb,
     mbti_question_kb,
     short_summary_kb,
+    short_summary_regen_kb,
 )
 from scoring import (
     DISC_DATA,
@@ -53,6 +55,15 @@ WELCOME_TEXT = (
     "• <b>DISC</b> — 24 блока, поведенческий профиль (D, I, S, C).\n"
     "• <b>Управленческий потенциал</b> — 24 рабочих кейса (лидерство, неопределённость, критика, амбиции)."
 )
+
+
+def make_tests_fingerprint(records: list[dict]) -> str:
+    """Уникальный слепок текущих результатов тестов кандидата для кэша сводки."""
+    ordered = sorted(records, key=lambda r: r["test_type"])
+    return "|".join(
+        f"{r['test_type']}:{r['result_code']}:{r['created_at'].isoformat()}"
+        for r in ordered
+    )
 
 
 async def safe_edit_text(message: Message, text: str, reply_markup=None) -> None:
@@ -250,7 +261,7 @@ async def cb_cancel_test(callback: CallbackQuery, state: FSMContext) -> None:
 
 
 # =====================================================================
-# АДМИН-ДОСЬЕ (/dossier) И КРАТКАЯ ВЫЖИМКА
+# АДМИН-ДОСЬЕ (/dossier), ЗАПОМИНАНИЕ СВОДКИ И КРАТКАЯ ВЫЖИМКА
 # =====================================================================
 
 @router.message(Command("dossier"))
@@ -318,13 +329,13 @@ async def cb_dossier_view(
     await callback.answer()
 
 
-@router.callback_query(F.data.startswith("dossier:ai:"))
-async def cb_dossier_ai(
+async def _handle_dossier_ai(
     callback: CallbackQuery,
     bot: Bot,
     admin_ids: list[int],
     db: Database,
     gemini_api_key: str | None,
+    force_regen: bool = False,
 ) -> None:
     if callback.from_user.id not in admin_ids:
         await callback.answer("Нет доступа", show_alert=True)
@@ -336,15 +347,34 @@ async def cb_dossier_ai(
         await callback.answer("Данные не найдены", show_alert=True)
         return
 
-    await callback.answer("⏳ Собираю сводный ИИ-портрет...")
     latest = max(records, key=lambda r: r["created_at"])
     full_name = latest["full_name"]
+    fingerprint = make_tests_fingerprint(records)
 
-    ai_text = await generate_dossier_ai_summary(
-        api_key=gemini_api_key,
-        full_name=full_name,
-        records=records,
-    )
+    saved = await db.get_candidate_summary(target_user_id)
+    if (
+        not force_regen
+        and saved
+        and saved.get("tests_fingerprint") == fingerprint
+        and saved.get("full_summary")
+    ):
+        await callback.answer("📌 Загружаю сохранённый ИИ-портрет...")
+        ai_text = saved["full_summary"]
+    else:
+        await callback.answer("⏳ Собираю и запоминаю сводный ИИ-портрет...")
+        ai_text = await generate_dossier_ai_summary(
+            api_key=gemini_api_key,
+            full_name=full_name,
+            records=records,
+        )
+        if ai_text:
+            await db.save_candidate_summary(
+                user_id=target_user_id,
+                full_name=full_name,
+                full_summary=ai_text,
+                tests_fingerprint=fingerprint,
+            )
+
     if ai_text:
         header = (
             f"🤖 <b>СВОДНЫЙ ИИ-ПОРТРЕТ: {html.escape(full_name)}</b>\n"
@@ -354,8 +384,155 @@ async def cb_dossier_ai(
             bot,
             callback.from_user.id,
             header + ai_text,
-            reply_markup=short_summary_kb(target_user_id, "ALL"),
+            reply_markup=full_summary_kb(target_user_id),
         )
+    else:
+        await bot.send_message(
+            callback.from_user.id,
+            "⚠️ Не удалось получить ответ от ИИ. Попробуйте чуть позже.",
+        )
+
+
+@router.callback_query(F.data.startswith("dossier:ai:"))
+async def cb_dossier_ai(
+    callback: CallbackQuery,
+    bot: Bot,
+    admin_ids: list[int],
+    db: Database,
+    gemini_api_key: str | None,
+) -> None:
+    await _handle_dossier_ai(callback, bot, admin_ids, db, gemini_api_key, force_regen=False)
+
+
+@router.callback_query(F.data.startswith("dossier:ai_regen:"))
+async def cb_dossier_ai_regen(
+    callback: CallbackQuery,
+    bot: Bot,
+    admin_ids: list[int],
+    db: Database,
+    gemini_api_key: str | None,
+) -> None:
+    await _handle_dossier_ai(callback, bot, admin_ids, db, gemini_api_key, force_regen=True)
+
+
+async def _handle_ai_short_summary(
+    callback: CallbackQuery,
+    bot: Bot,
+    admin_ids: list[int],
+    db: Database,
+    gemini_api_key: str | None,
+    force_regen: bool = False,
+) -> None:
+    if callback.from_user.id not in admin_ids:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+
+    parts = callback.data.split(":")
+    target_user_id = int(parts[1])
+    scope = parts[2] if len(parts) > 2 else "ALL"
+
+    records = await db.get_candidate_results(target_user_id)
+    if not records:
+        await callback.answer("Данные кандидата не найдены", show_alert=True)
+        return
+
+    filtered = [r for r in records if scope == "ALL" or r["test_type"] == scope] or records
+    latest = max(filtered, key=lambda r: r["created_at"])
+    full_name = latest["full_name"]
+
+    if scope == "ALL":
+        fingerprint = make_tests_fingerprint(records)
+        saved = await db.get_candidate_summary(target_user_id)
+
+        # 1. Если уже есть сохранённая выжимка для актуальной полной сводки — отдаём сразу
+        if (
+            not force_regen
+            and saved
+            and saved.get("tests_fingerprint") == fingerprint
+            and saved.get("full_summary")
+            and saved.get("short_summary")
+        ):
+            await callback.answer("⚡ Загружаю выжимку по полной сводке...")
+            short_text = saved["short_summary"]
+        else:
+            await callback.answer("⚡ Собираю выжимку строго по полной сводке...")
+            # 2. Берём запомненную полную сводку из БД; если её ещё нет — сначала генерируем и запоминаем
+            if (
+                saved
+                and saved.get("tests_fingerprint") == fingerprint
+                and saved.get("full_summary")
+            ):
+                full_summary_text = saved["full_summary"]
+            else:
+                full_summary_text = await generate_dossier_ai_summary(
+                    api_key=gemini_api_key,
+                    full_name=full_name,
+                    records=records,
+                )
+                if not full_summary_text:
+                    await bot.send_message(
+                        callback.from_user.id,
+                        "⚠️ Не удалось получить ответ от ИИ. Попробуйте чуть позже.",
+                    )
+                    return
+                await db.save_candidate_summary(
+                    user_id=target_user_id,
+                    full_name=full_name,
+                    full_summary=full_summary_text,
+                    tests_fingerprint=fingerprint,
+                )
+
+            # 3. Строим 10-строчную выжимку строго исходя из запомненной полной сводки
+            short_text = await generate_short_ai_summary(
+                api_key=gemini_api_key,
+                full_name=full_name,
+                records=records,
+                scope="ALL",
+                source_ai_text=full_summary_text,
+            )
+            if short_text:
+                await db.save_candidate_short_summary(target_user_id, short_text)
+
+        if short_text:
+            header = (
+                f"⚡ <b>КРАТКАЯ ВЫЖИМКА: {html.escape(full_name)}</b>\n"
+                f"<i>(На основе полной сводки)</i>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n\n"
+            )
+            await send_long_message(
+                bot,
+                callback.from_user.id,
+                header + short_text,
+                reply_markup=short_summary_regen_kb(target_user_id, "ALL"),
+            )
+        else:
+            await bot.send_message(
+                callback.from_user.id,
+                "⚠️ Не удалось получить ответ от ИИ. Попробуйте чуть позже.",
+            )
+        return
+
+    # Для одиночного теста сразу после его завершения
+    await callback.answer("⚡ Собираю краткую выжимку...")
+    source_ai_text = None
+    if callback.message and callback.message.text and "ДОСЬЕ КАНДИДАТА" not in callback.message.text:
+        source_ai_text = callback.message.text
+
+    short_text = await generate_short_ai_summary(
+        api_key=gemini_api_key,
+        full_name=full_name,
+        records=records,
+        scope=scope,
+        source_ai_text=source_ai_text,
+    )
+    if short_text:
+        scope_label = TEST_NAMES_RU.get(scope, scope)
+        header = (
+            f"⚡ <b>КРАТКАЯ ВЫЖИМКА: {html.escape(full_name)}</b>\n"
+            f"<i>({html.escape(scope_label)})</i>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n\n"
+        )
+        await send_long_message(bot, callback.from_user.id, header + short_text)
     else:
         await bot.send_message(
             callback.from_user.id,
@@ -371,52 +548,18 @@ async def cb_ai_short_summary(
     db: Database,
     gemini_api_key: str | None,
 ) -> None:
-    if callback.from_user.id not in admin_ids:
-        await callback.answer("Нет доступа", show_alert=True)
-        return
+    await _handle_ai_short_summary(callback, bot, admin_ids, db, gemini_api_key, force_regen=False)
 
-    parts = callback.data.split(":")
-    target_user_id = int(parts[1])
-    scope = parts[2] if len(parts) > 2 else "ALL"
 
-    records = await db.get_candidate_results(target_user_id)
-    if not records:
-        await callback.answer("Данные кандидата не найдены", show_alert=True)
-        return
-
-    await callback.answer("⚡ Собираю краткую выжимку...")
-    filtered = [r for r in records if scope == "ALL" or r["test_type"] == scope] or records
-    latest = max(filtered, key=lambda r: r["created_at"])
-    full_name = latest["full_name"]
-
-    source_ai_text = None
-    if callback.message and callback.message.text and "ДОСЬЕ КАНДИДАТА" not in callback.message.text:
-        source_ai_text = callback.message.text
-
-    short_text = await generate_short_ai_summary(
-        api_key=gemini_api_key,
-        full_name=full_name,
-        records=records,
-        scope=scope,
-        source_ai_text=source_ai_text,
-    )
-    if short_text:
-        scope_label = (
-            TEST_NAMES_RU.get(scope, "Все пройденные тесты")
-            if scope != "ALL"
-            else "Все пройденные тесты"
-        )
-        header = (
-            f"⚡ <b>КРАТКАЯ ВЫЖИМКА: {html.escape(full_name)}</b>\n"
-            f"<i>({html.escape(scope_label)})</i>\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n\n"
-        )
-        await send_long_message(bot, callback.from_user.id, header + short_text)
-    else:
-        await bot.send_message(
-            callback.from_user.id,
-            "⚠️ Не удалось получить ответ от ИИ. Попробуйте чуть позже.",
-        )
+@router.callback_query(F.data.startswith("ai_short_regen:"))
+async def cb_ai_short_regen(
+    callback: CallbackQuery,
+    bot: Bot,
+    admin_ids: list[int],
+    db: Database,
+    gemini_api_key: str | None,
+) -> None:
+    await _handle_ai_short_summary(callback, bot, admin_ids, db, gemini_api_key, force_regen=True)
 
 
 # =====================================================================
