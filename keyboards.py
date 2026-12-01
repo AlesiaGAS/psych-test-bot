@@ -119,6 +119,20 @@ def dossier_card_kb(user_id: int) -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
+def full_summary_kb(user_id: int) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="⚡ Краткая выжимка (10 строк)",
+        callback_data=f"ai_short:{user_id}:ALL",
+    )
+    builder.button(
+        text="🔄 Перегенерировать сводку",
+        callback_data=f"dossier:ai_regen:{user_id}",
+    )
+    builder.adjust(1)
+    return builder.as_markup()
+
+
 def short_summary_kb(user_id: int, scope: str = "ALL") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -126,6 +140,19 @@ def short_summary_kb(user_id: int, scope: str = "ALL") -> InlineKeyboardMarkup:
                 InlineKeyboardButton(
                     text="⚡ Краткая выжимка (10 строк)",
                     callback_data=f"ai_short:{user_id}:{scope}",
+                )
+            ]
+        ]
+    )
+
+
+def short_summary_regen_kb(user_id: int, scope: str = "ALL") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔄 Обновить выжимку",
+                    callback_data=f"ai_short_regen:{user_id}:{scope}",
                 )
             ]
         ]
