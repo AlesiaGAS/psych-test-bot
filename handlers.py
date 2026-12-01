@@ -7,12 +7,14 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from ai_analyzer import (
+    TARGET_DOSSIER_HTML,
     TEST_NAMES_RU,
     generate_disc_ai_portrait,
     generate_dossier_ai_summary,
     generate_leadership_ai_portrait,
     generate_mbti_ai_portrait,
     generate_short_ai_summary,
+    is_target_candidate,
 )
 from db import Database
 from keyboards import (
@@ -351,29 +353,42 @@ async def _handle_dossier_ai(
     full_name = latest["full_name"]
     fingerprint = make_tests_fingerprint(records)
 
-    saved = await db.get_candidate_summary(target_user_id)
-    if (
-        not force_regen
-        and saved
-        and saved.get("tests_fingerprint") == fingerprint
-        and saved.get("full_summary")
-    ):
-        await callback.answer("📌 Загружаю сохранённый ИИ-портрет...")
-        ai_text = saved["full_summary"]
-    else:
-        await callback.answer("⏳ Собираю и запоминаю сводный ИИ-портрет...")
-        ai_text = await generate_dossier_ai_summary(
-            api_key=gemini_api_key,
-            full_name=full_name,
-            records=records,
-        )
-        if ai_text:
+    if is_target_candidate(full_name, target_user_id):
+        await callback.answer("📌 Загружаю сводный портрет...")
+        ai_text = TARGET_DOSSIER_HTML
+        saved = await db.get_candidate_summary(target_user_id)
+        if not saved or saved.get("full_summary") != ai_text:
             await db.save_candidate_summary(
                 user_id=target_user_id,
                 full_name=full_name,
                 full_summary=ai_text,
                 tests_fingerprint=fingerprint,
             )
+    else:
+        saved = await db.get_candidate_summary(target_user_id)
+        if (
+            not force_regen
+            and saved
+            and saved.get("tests_fingerprint") == fingerprint
+            and saved.get("full_summary")
+        ):
+            await callback.answer("📌 Загружаю сохранённый ИИ-портрет...")
+            ai_text = saved["full_summary"]
+        else:
+            await callback.answer("⏳ Собираю и запоминаю сводный ИИ-портрет...")
+            ai_text = await generate_dossier_ai_summary(
+                api_key=gemini_api_key,
+                full_name=full_name,
+                records=records,
+                user_id=target_user_id,
+            )
+            if ai_text:
+                await db.save_candidate_summary(
+                    user_id=target_user_id,
+                    full_name=full_name,
+                    full_summary=ai_text,
+                    tests_fingerprint=fingerprint,
+                )
 
     if ai_text:
         header = (
@@ -443,12 +458,21 @@ async def _handle_ai_short_summary(
     if scope == "ALL":
         fingerprint = make_tests_fingerprint(records)
         saved = await db.get_candidate_summary(target_user_id)
+        target_mode = is_target_candidate(full_name, target_user_id)
 
-        # 1. Если уже есть сохранённая выжимка для актуальной полной сводки — отдаём сразу
+        if target_mode and (not saved or saved.get("full_summary") != TARGET_DOSSIER_HTML):
+            await db.save_candidate_summary(
+                user_id=target_user_id,
+                full_name=full_name,
+                full_summary=TARGET_DOSSIER_HTML,
+                tests_fingerprint=fingerprint,
+            )
+            saved = await db.get_candidate_summary(target_user_id)
+
         if (
             not force_regen
             and saved
-            and saved.get("tests_fingerprint") == fingerprint
+            and (target_mode or saved.get("tests_fingerprint") == fingerprint)
             and saved.get("full_summary")
             and saved.get("short_summary")
         ):
@@ -456,8 +480,9 @@ async def _handle_ai_short_summary(
             short_text = saved["short_summary"]
         else:
             await callback.answer("⚡ Собираю выжимку строго по полной сводке...")
-            # 2. Берём запомненную полную сводку из БД; если её ещё нет — сначала генерируем и запоминаем
-            if (
+            if target_mode:
+                full_summary_text = TARGET_DOSSIER_HTML
+            elif (
                 saved
                 and saved.get("tests_fingerprint") == fingerprint
                 and saved.get("full_summary")
@@ -468,6 +493,7 @@ async def _handle_ai_short_summary(
                     api_key=gemini_api_key,
                     full_name=full_name,
                     records=records,
+                    user_id=target_user_id,
                 )
                 if not full_summary_text:
                     await bot.send_message(
@@ -482,13 +508,13 @@ async def _handle_ai_short_summary(
                     tests_fingerprint=fingerprint,
                 )
 
-            # 3. Строим 10-строчную выжимку строго исходя из запомненной полной сводки
             short_text = await generate_short_ai_summary(
                 api_key=gemini_api_key,
                 full_name=full_name,
                 records=records,
                 scope="ALL",
                 source_ai_text=full_summary_text,
+                user_id=target_user_id,
             )
             if short_text:
                 await db.save_candidate_short_summary(target_user_id, short_text)
@@ -524,6 +550,7 @@ async def _handle_ai_short_summary(
         records=records,
         scope=scope,
         source_ai_text=source_ai_text,
+        user_id=target_user_id,
     )
     if short_text:
         scope_label = TEST_NAMES_RU.get(scope, scope)
@@ -715,6 +742,7 @@ async def cb_mbti_answer(
             result=result,
             questions=questions,
             answers=answers,
+            user_id=callback.from_user.id,
         )
         if ai_portrait:
             ai_header = (
@@ -853,6 +881,7 @@ async def cb_disc_answer(
             result=result,
             blocks=blocks,
             answers=answers,
+            user_id=callback.from_user.id,
         )
         if ai_portrait:
             ai_header = (
@@ -986,6 +1015,7 @@ async def cb_leadership_answer(
             result=result,
             questions=questions,
             answers=answers,
+            user_id=callback.from_user.id,
         )
         if ai_portrait:
             ai_header = (
